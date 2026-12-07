@@ -1,0 +1,36 @@
+<tool id="bircon_mosaic_gate" name="bircon gate-mosaic" version="0.1.0+galaxy0" profile="23.0">
+    <description>Hard workflow gate withholding chimeric mixture consensus FASTAs before EGGMAN / rhiztype mosaic calling</description>
+    <requirements>
+        <requirement type="package" version="0.1.0">bircon</requirement>
+    </requirements>
+    <command detect_errors="exit_code"><![CDATA[
+        bircon gate-mosaic
+            --consensus-json '$consensus_report'
+            #if $mixture_result:
+                --demix-json '$mixture_result'
+            #end if
+            --in-fasta '$input_consensus'
+            --out-fasta '$clonal_consensus'
+            --out-receipt-json '$gate_receipt'
+    ]]></command>
+    <inputs>
+        <param name="input_consensus" type="data" format="fasta" label="Consensus FASTA from bircon consensus"/>
+        <param name="consensus_report" type="data" format="json" label="ConsensusReport JSON from bircon consensus"/>
+        <param name="mixture_result" type="data" format="json" optional="true" label="Optional SampleMixtureResult JSON from bircon demix"/>
+    </inputs>
+    <outputs>
+        <data name="clonal_consensus" format="fasta" label="${tool.name} on ${on_string}: clonal-gated FASTA for mosaic calling"/>
+        <data name="gate_receipt" format="json" label="${tool.name} on ${on_string}: mosaic gate decision receipt"/>
+    </outputs>
+    <tests>
+        <test expect_num_outputs="2">
+            <param name="input_consensus" value="test_cons.fasta"/>
+            <param name="consensus_report" value="test_cons_report.json"/>
+            <output name="gate_receipt">
+                <assert_contents>
+                    <has_text text="&quot;mosaic_calling_permitted&quot;"/>
+                </assert_contents>
+            </output>
+        </test>
+    </tests>
+</tool>

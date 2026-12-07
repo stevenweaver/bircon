@@ -1,0 +1,24 @@
+# Build outputs & WASM bundles
+/target/
+**/target/
+**/pkg/
+**/out/
+
+# Local SLURM scripts & logs
+**/slurm_*.sh
+**/*.out
+**/*.err
+
+# Local cohort sweeps, third-party audit checkouts, and validation scratch data
+/phase0/
+/review_ivar/
+/validation_data/
+/validation_suite/
+/.licenses/
+/.nested_git_backup/
+
+# Internal session handoffs & intermediate audit logs
+/HANDOFF.md
+/AUDIT_FINDINGS.md
+/AXOMEME_RESULTS_REPORT.md
+/VALIDATION_AND_COMPLETION_REPORT.md

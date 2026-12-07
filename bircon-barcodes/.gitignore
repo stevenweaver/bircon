@@ -1,0 +1,6 @@
+/target/
+/out/
+build_node1.out
+build_node1.err
+build_node2.out
+build_node2.err

@@ -1,0 +1,69 @@
+<tool id="bircon_consensus" name="bircon consensus" version="0.1.0+galaxy0" profile="23.0">
+    <description>Soft-mask-respecting, mixture-aware viral consensus caller (replaces ivar_consensus)</description>
+    <requirements>
+        <requirement type="package" version="0.1.0">bircon</requirement>
+    </requirements>
+    <command detect_errors="exit_code"><![CDATA[
+        bircon consensus
+            --bam '$input_bam'
+            --pack '$pack_dir'
+            #if $ref_fasta:
+                --ref-fasta '$ref_fasta'
+            #end if
+            #if $mask_json:
+                --mask-json '$mask_json'
+            #end if
+            #if $bed_dir:
+                --bed-dir '$bed_dir'
+            #end if
+            #if not $auto_primers:
+                --no-auto-primers
+            #end if
+            --min-qual $min_qual
+            --min-freq $min_freq
+            --min-indel-freq $min_indel_freq
+            --min-depth $min_depth
+            --out-fasta '$consensus'
+            --out-json '$consensus_report'
+        &&
+        test -s '$consensus'
+        &&
+        grep -q '^>' '$consensus'
+        &&
+        test "$(grep -v '^>' '$consensus' | tr -d '\n' | wc -c)" -gt 0
+        &&
+        grep -q '"length_invariant_verified": true' '$consensus_report'
+    ]]></command>
+    <inputs>
+        <param name="input_bam" type="data" format="bam" label="Mapped BAM dataset"/>
+        <param name="pack_dir" type="text" label="EGGMAN declarative profile pack path"/>
+        <param name="ref_fasta" type="data" format="fasta" optional="true" label="Fixed mapping reference FASTA"/>
+        <param name="mask_json" type="data" format="json" optional="true" label="Precomputed bircon primers report JSON"/>
+        <param name="bed_dir" type="text" optional="true" label="Optional primer BED scheme directory"/>
+        <param name="auto_primers" type="boolean" checked="true" label="Automatically detect and soft-mask primer cliffs when mask_json is absent"/>
+        <param name="min_qual" type="integer" value="20" min="0" max="60" label="Minimum Phred base quality"/>
+        <param name="min_freq" type="float" value="0.75" min="0.5" max="1.0" label="Consensus frequency threshold"/>
+        <param name="min_indel_freq" type="float" value="0.80" min="0.5" max="1.0" label="Consensus indel frequency threshold"/>
+        <param name="min_depth" type="integer" value="5" min="1" label="Minimum unmasked depth before calling N"/>
+    </inputs>
+    <outputs>
+        <data name="consensus" format="fasta" label="${tool.name} on ${on_string}: consensus FASTA"/>
+        <data name="consensus_report" format="json" label="${tool.name} on ${on_string}: ambiguity and mixture-gate JSON"/>
+    </outputs>
+    <tests>
+        <test expect_num_outputs="2">
+            <param name="input_bam" value="test_sc2_isolate.bam"/>
+            <param name="pack_dir" value="sars_cov2_wuhan"/>
+            <output name="consensus">
+                <assert_contents>
+                    <has_line_matching expression="^>Consensus_NC_045512\.2_threshold_0\.75_quality_20$"/>
+                </assert_contents>
+            </output>
+            <output name="consensus_report">
+                <assert_contents>
+                    <has_text text="&quot;length_invariant_verified&quot;: true"/>
+                </assert_contents>
+            </output>
+        </test>
+    </tests>
+</tool>

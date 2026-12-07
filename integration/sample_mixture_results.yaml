@@ -1,0 +1,418 @@
+id: https://github.com/galaxyproject/brc-analytics/blob/main/catalog/py_package/catalog_build/schema/sample_mixture_results.yaml#
+name: sample_mixture_results
+description: >-
+  Sibling schema to precomputed_results.yaml for sample-level Beta-Binomial MDL lineage
+  deconvolution, residual/novel haplotype mass, per-segment influenza reassortment concordance,
+  and physical read-pair cis/trans mosaic disambiguation (one SampleMixtureResult per sequencing run).
+
+prefixes:
+  linkml: https://w3id.org/linkml/
+
+imports:
+  - linkml:types
+
+enums:
+  CisTransVerdict:
+    description: >-
+      Fragment-level physical phasing verdict separating single-virion recombinants from
+      multi-virion co-infections / wastewater mixtures. INDETERMINATE is a first-class value
+      used whenever informative position pairs exceed physical fragment insert reach.
+    permissible_values:
+      CLONAL:
+        description: Single dominant lineage with no trans-linked polymorphism or chimeric cis breakpoints.
+      SAMPLE_MIXTURE:
+        description: Co-infection or wastewater mixture confirmed by significant diagonal trans allele segregation across fragments.
+      ISOLATE_MOSAIC:
+        description: Single recombinant virion (or unlisted inter-segment reassortant) confirmed by physical cis-chimeric fragments or discordant pure segments.
+      INDETERMINATE:
+        description: Multiple components or candidate mosaic blocks detected in bulk counts, but zero spanning fragments bridge divergent defining position pairs.
+
+classes:
+  SampleMixtureResultsDataset:
+    description: Root object containing a collection of sample-level mixture and cis/trans phasing results.
+    tree_root: true
+    attributes:
+      results:
+        description: Collection of mixture deconvolution results, one per sequencing run.
+        required: true
+        multivalued: true
+        range: SampleMixtureResult
+
+  SampleMixtureResult:
+    description: >-
+      Sample-level deconvolution and physical cis/trans mosaic disambiguation result for one SRA/ENA sequencing run.
+      Sibling of PrecomputedResult (which has per-sequence cardinality).
+    attributes:
+      schema_version:
+        description: Schema version tag (e.g. bircon-sample-mixture/1).
+        required: true
+        range: string
+      run_id:
+        description: Sequencing run accession or sample identifier (e.g. SRR/ERR accession).
+        required: true
+        range: string
+      is_segmented:
+        description: True for multi-segment pathogens (e.g. Influenza A 8-segment pack) deconvolved independently per segment.
+        required: true
+        range: boolean
+      rho_overdispersion:
+        description: Per-run Beta-Binomial intra-class correlation / overdispersion estimated from invariant coding sites.
+        required: true
+        range: float
+      mdl_total_bits:
+        description: Minimum two-part description length (model + Beta-Binomial data code length, in bits) of the selected support.
+        required: true
+        range: float
+      abundances:
+        description: Sparse lineage abundance estimates above reporting floor on the probability simplex.
+        required: false
+        multivalued: true
+        range: AbundanceEstimate
+      residual_mass:
+        description: Fitted simplex abundance (0.0-1.0) of the synthetic novel/unmodeled haplotype column.
+        required: true
+        range: float
+      n_residual_transmitted_sites:
+        description: Number of coding positions requiring explicit residual allele transmission under MDL.
+        required: true
+        range: integer
+      verdict:
+        description: Physical fragment cis/trans disambiguation verdict.
+        required: true
+        range: CisTransVerdict
+      consensus_mixture_gate_blocked:
+        description: True when upstream ConsensusReport.is_sample_mixture blocked downstream ISOLATE_MOSAIC mosaic calling.
+        required: true
+        range: boolean
+      n_informative_pairs:
+        description: Count of divergent defining position pairs spanned by >= 5 fragments that actively discriminate cis vs trans.
+        required: true
+        range: integer
+      breakpoint_ci:
+        description: Tightest fragment-bracketed recombination breakpoint interval when verdict is ISOLATE_MOSAIC.
+        required: false
+        range: BreakpointInterval
+      identifiability:
+        description: Sample-specific covered-site barcode identifiability, dropout accounting, Gram conditioning, and KKT convergence certificate.
+        required: true
+        range: ContigIdentifiability
+      per_segment:
+        description: Independent per-segment MDL mixture results when is_segmented is true.
+        required: false
+        multivalued: true
+        range: SegmentMixtureResult
+      segment_concordance:
+        description: Cross-segment donor constellation concordance and reassortment summary when is_segmented is true.
+        required: false
+        range: SegmentConcordance
+      provenance:
+        description: Reproducible workflow, pack, barcode-snapshot, and primer-masking provenance.
+        required: true
+        range: MixtureProvenance
+
+  AbundanceEstimate:
+    description: Estimated relative abundance, covered-site equivalence class membership, and 95% profile/Fisher confidence interval for one lineage class or segment donor.
+    attributes:
+      lineage:
+        description: Barcode lineage or covered-site equivalence class display label (e.g. "XBB | XBB.1.5").
+        required: true
+        range: string
+      equivalence_class_id:
+        description: Content-addressed SHA-256 prefix identifier over sorted member_lineages.
+        required: true
+        range: string
+      member_lineages:
+        description: Constituent catalog profiles observationally identical across covered barcode sites in this sample/segment.
+        required: true
+        multivalued: true
+        range: string
+      is_degenerate_class:
+        description: True when >= 2 catalog profiles collapsed into this covered-site equivalence class.
+        required: true
+        range: boolean
+      eggman_crosswalk:
+        description: Optional crosswalk to the curated EGGMAN parental trunk or certified genotype label.
+        required: false
+        range: string
+      theta:
+        description: Relative abundance on [0.0, 1.0].
+        required: true
+        range: float
+      ci:
+        description: Two-element [low, high] 95% confidence interval on [0.0, 1.0].
+        required: true
+        multivalued: true
+        range: float
+      usable_defining_sites:
+        description: Count of defining barcode positions covered at >= min_site_depth after primer soft-masking.
+        required: true
+        range: integer
+      total_defining_sites:
+        description: Total static defining barcode positions for this class in the sidecar.
+        required: true
+        range: integer
+      collapsed_because:
+        description: Uncovered distinguishing positions explaining why constituent profiles collapsed in this sample.
+        required: false
+        multivalued: true
+        range: CollapsedMarkerReason
+      near_tie_competitors:
+        description: Unselected classes within covered Hamming distance <= 2 or MDL swap margin < 10 bits.
+        required: false
+        multivalued: true
+        range: NearTieCompetitor
+
+  CollapsedMarkerReason:
+    description: Attribution of a lost distinguishing barcode site to amplicon dropout vs Phase 1 primer soft-masking.
+    attributes:
+      pos:
+        required: true
+        range: integer
+      reason:
+        required: true
+        range: string
+      raw_depth:
+        required: true
+        range: integer
+      unmasked_depth:
+        required: true
+        range: integer
+
+  NearTieCompetitor:
+    description: Post-solve near-tie competitor class and exact Beta-Binomial MDL swap margin.
+    attributes:
+      equivalence_class_id:
+        required: true
+        range: string
+      member_lineages:
+        required: true
+        multivalued: true
+        range: string
+      covered_hamming_distance:
+        required: true
+        range: integer
+      distinguishing_positions:
+        required: true
+        multivalued: true
+        range: integer
+      effective_distinguishing_depth:
+        required: true
+        range: float
+      delta_mdl_bits:
+        required: true
+        range: float
+
+  ContigIdentifiability:
+    description: Per-sample (or per-segment) covered-site barcode identifiability and solver convergence certificate.
+    attributes:
+      status:
+        required: true
+        range: string
+      covered_barcode_sites:
+        required: true
+        range: integer
+      total_barcode_sites:
+        required: true
+        range: integer
+      primer_masked_barcode_sites:
+        required: true
+        range: integer
+      dropout_barcode_sites:
+        required: true
+        range: integer
+      catalog_lineages_total:
+        required: true
+        range: integer
+      distinct_covered_classes:
+        required: true
+        range: integer
+      dropout_unidentifiable_lineages:
+        required: false
+        multivalued: true
+        range: string
+      support_gram_condition_number:
+        required: false
+        range: float
+      solver_kkt_gap:
+        required: true
+        range: float
+      solver_converged:
+        required: true
+        range: boolean
+
+  BreakpointInterval:
+    description: Fragment-spanned recombination breakpoint interval and supporting 2x2 contingency counts.
+    attributes:
+      contig:
+        description: Reference contig or segment name.
+        required: true
+        range: string
+      position:
+        description: Midpoint genomic coordinate (1-based) of the bracketed breakpoint interval.
+        required: true
+        range: integer
+      ci_low:
+        description: Rightmost 5'-donor defining position observed in cis before the switch (1-based).
+        required: true
+        range: integer
+      ci_high:
+        description: Leftmost 3'-donor defining position observed in cis after the switch (1-based).
+        required: true
+        range: integer
+      donor_5prime:
+        description: Lineage contributing the 5' allele across spanning chimeric fragments.
+        required: true
+        range: string
+      donor_3prime:
+        description: Lineage contributing the 3' allele across spanning chimeric fragments.
+        required: true
+        range: string
+      p_fisher:
+        description: Two-sided Fisher's exact p-value on the 2x2 contingency table (populated only when all four marginal totals are positive; null on concentrated single-haplotype mosaic tables).
+        required: false
+        range: float
+      p_mosaic_binomial:
+        description: Exact one-sided Binomial tail p-value of observing n12+n21 chimeric spanning fragments under a non-recombinant per-fragment error null (p0 = 0.01).
+        required: false
+        range: float
+      n11:
+        required: true
+        range: integer
+      n12:
+        required: true
+        range: integer
+      n21:
+        required: true
+        range: integer
+      n22:
+        required: true
+        range: integer
+
+  SegmentMixtureResult:
+    description: Independent Beta-Binomial MDL deconvolution result for one viral genomic segment.
+    attributes:
+      segment:
+        required: true
+        range: string
+      total_lineages_searched:
+        required: true
+        range: integer
+      n_evaluated_sites:
+        required: true
+        range: integer
+      rho_overdispersion:
+        required: true
+        range: float
+      mdl_total_bits:
+        required: true
+        range: float
+      mdl_model_bits:
+        required: true
+        range: float
+      mdl_data_bits:
+        required: true
+        range: float
+      abundances:
+        required: false
+        multivalued: true
+        range: AbundanceEstimate
+      residual_mass:
+        required: true
+        range: float
+      n_residual_transmitted_sites:
+        required: true
+        range: integer
+      verdict:
+        required: true
+        range: CisTransVerdict
+      n_informative_pairs:
+        required: true
+        range: integer
+      breakpoint_ci:
+        required: false
+        range: BreakpointInterval
+      identifiability:
+        required: true
+        range: ContigIdentifiability
+
+  SegmentConcordance:
+    description: Joint 8-segment donor concordance and reassortment assessment for segmented viruses.
+    attributes:
+      n_segments_expected:
+        required: true
+        range: integer
+      segments_evaluated:
+        required: true
+        range: integer
+      segments_missing:
+        required: false
+        multivalued: true
+        range: string
+      all_segments_single_dominant:
+        required: true
+        range: boolean
+      dominant_donors_by_segment:
+        description: Map from segment short name to dominant donor class identifier.
+        required: false
+        range: string
+      dominant_thetas_by_segment:
+        description: Map from segment short name to dominant donor simplex abundance.
+        required: false
+        range: float
+      matched_compendium_genotype:
+        required: false
+        range: string
+      is_unlisted_reassortant:
+        required: true
+        range: boolean
+      concordance_summary:
+        required: true
+        range: string
+
+  MixtureProvenance:
+    description: Provenance extending WorkflowProvenance with pinned barcode derivation and primer masking metadata.
+    attributes:
+      workflow_trs_id:
+        required: false
+        range: string
+      workflow_version:
+        required: false
+        range: string
+      invocation_id:
+        required: false
+        range: string
+      tool_name:
+        required: true
+        range: string
+      tool_version:
+        required: true
+        range: string
+      profile_pack:
+        required: true
+        range: string
+      pack_version:
+        required: true
+        range: string
+      snapshot_date:
+        required: true
+        range: string
+      designation_release:
+        description: Pinned cov-lineages/pango-designation release tag (null for coarse/flu packs).
+        required: false
+        range: string
+      usher_tree_date:
+        description: Pinned UShER global phylogeny snapshot date (null for coarse/flu packs).
+        required: false
+        range: string
+      barcode_matrix_sha256:
+        description: Canonical SHA-256 digest of the barcode matrix consumed by demix.
+        required: true
+        range: string
+      primer_scheme_inferred:
+        description: Inferred primer BED scheme name, denovo, or none.
+        required: true
+        range: string
+      mask_policy:
+        description: Applied primer soft-masking policy (bed_adopted_intact, bed_adopted_pretrimmed, denovo_cliffs, none).
+        required: true
+        range: string

@@ -1,0 +1,60 @@
+<tool id="bircon_primers_and_demix" name="bircon primers + demix" version="0.1.0+galaxy0" profile="23.0">
+    <description>Empirical 5'-cliff primer detection and Beta-Binomial MDL deconvolution + cis/trans phasing</description>
+    <requirements>
+        <requirement type="package" version="0.1.0">bircon</requirement>
+    </requirements>
+    <command detect_errors="exit_code"><![CDATA[
+        bircon primers
+            --bam '$input_bam'
+            --pack '$pack_dir'
+            #if $ref_fasta:
+                --ref-fasta '$ref_fasta'
+            #end if
+            #if $bed_dir:
+                --bed-dir '$bed_dir'
+            #end if
+            --out-json '$primer_report'
+        &&
+        bircon demix
+            --run-id '$input_bam.element_identifier'
+            --bam '$input_bam'
+            --pack '$pack_dir'
+            --barcodes '$barcodes_json'
+            #if $ref_fasta:
+                --ref-fasta '$ref_fasta'
+            #end if
+            #if $consensus_json:
+                --consensus-json '$consensus_json'
+            #end if
+            --max-support $max_support
+            --min-abundance $min_abundance
+            --mask-json '$primer_report'
+            --out-json '$mixture_result'
+    ]]></command>
+    <inputs>
+        <param name="input_bam" type="data" format="bam" label="Mapped sample BAM (pre-split or contig BAM)"/>
+        <param name="pack_dir" type="text" label="EGGMAN declarative profile pack path"/>
+        <param name="barcodes_json" type="data" format="json" label="Derived pack barcode sidecar JSON (bircon-barcodes)"/>
+        <param name="ref_fasta" type="data" format="fasta" optional="true" label="Fixed mapping reference FASTA"/>
+        <param name="consensus_json" type="data" format="json" optional="true" label="Optional bircon consensus JSON (gates mosaic calling when is_sample_mixture is true)"/>
+        <param name="bed_dir" type="text" optional="true" label="Optional primer BED scheme directory"/>
+        <param name="max_support" type="integer" value="8" min="1" max="16" label="Maximum stepwise lineage support size"/>
+        <param name="min_abundance" type="float" value="0.01" min="0.001" max="0.5" label="Minimum reported lineage relative abundance"/>
+    </inputs>
+    <outputs>
+        <data name="primer_report" format="json" label="${tool.name} on ${on_string}: primer cliff report"/>
+        <data name="mixture_result" format="json" label="${tool.name} on ${on_string}: SampleMixtureResult JSON"/>
+    </outputs>
+    <tests>
+        <test expect_num_outputs="2">
+            <param name="input_bam" value="test_sc2_mixture.bam"/>
+            <param name="pack_dir" value="sars_cov2_wuhan"/>
+            <param name="barcodes_json" value="sars_cov2_wuhan.barcodes.json"/>
+            <output name="mixture_result">
+                <assert_contents>
+                    <has_text text="&quot;schema_version&quot;: &quot;bircon-sample-mixture/1&quot;"/>
+                </assert_contents>
+            </output>
+        </test>
+    </tests>
+</tool>

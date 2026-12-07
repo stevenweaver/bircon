@@ -1,0 +1,4 @@
+/target/
+/pkg/
+slurm_build.out
+slurm_build.err
