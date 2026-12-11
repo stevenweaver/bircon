@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test-and-clippy:
+    name: Rust Workspace Tests, Clippy & WASM Target
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain (clippy + wasm32-unknown-unknown)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace unit & E2E integration tests
+        run: cargo test --workspace --locked
+
+      - name: Run workspace Clippy (-D warnings across all targets)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run WASM target Clippy (-D warnings on bircon)
+        run: cargo clippy -p bircon --lib --target wasm32-unknown-unknown --locked -- -D warnings
