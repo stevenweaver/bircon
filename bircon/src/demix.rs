@@ -18,23 +18,31 @@ use anyhow::{ bail, Result };
 use serde::{ Deserialize, Serialize };
 use std::collections::{ BTreeMap, BTreeSet, HashMap };
 
-use crate::pack::{ BarcodeSidecar, ConstellationMapEntry, ContigBarcodeMatrix };
-use crate::phasing::{ summarize_phasing, BreakpointInterval, CisTransVerdict, PhasingSummary };
-use crate::stats::{
-    beta_binomial_log2_and_grad, beta_binomial_log2_pmf, log2_binom, project_onto_simplex,
+use crate::pack::{
+    canonical_contig_alias_names, BarcodeSidecar, ConstellationMapEntry, ContigBarcodeMatrix,
+};
+use crate::phasing::{
+    bh_fdr_trans_accepted_count, summarize_phasing, BreakpointInterval, CisTransVerdict,
+    PairBaseObsMap, PhasingSummary,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use crate::stats::estimate_error_and_overdispersion_from_invariant;
+use crate::stats::{ beta_binomial_log2_and_grad, beta_binomial_log2_pmf, log2_binom };
+
+pub type ContigPairBaseObsMap = BTreeMap<String, PairBaseObsMap>;
 
 #[derive(Debug, Clone)]
 pub struct DemixParams {
-    pub min_qual: u8,          // default 20 (BAM mode)
-    pub min_site_depth: u32,   // default 10
-    pub min_abundance: f64,    // default 0.01 (1% reporting floor)
-    pub max_support: usize,    // default 8
-    pub min_pair_depth: u32,   // default 5 for cis/trans phasing
-    pub background_error: f64, // default 0.0015 (estimated from invariant coding sites in BAM mode)
+    pub min_mapq: u8,                   // default 20 (BAM mode)
+    pub min_qual: u8,                   // default 20 (BAM mode)
+    pub min_site_depth: u32,            // default 10
+    pub min_abundance: f64,             // default 0.01 (1% reporting floor)
+    pub max_support: usize,             // default 8
+    pub min_pair_depth: u32,            // default 5 for cis/trans phasing
+    pub background_error: f64,          // default 0.0015 (estimated from invariant coding sites in BAM mode)
     pub override_rho: Option<f64>,
+    pub novel_header_bits: f64,         // default 48.0
+    pub max_clonal_private_snps: usize, // default 12
     /// When set (e.g. via `--consensus-json` where `is_sample_mixture == true`), gates off `ISOLATE_MOSAIC` calling.
     pub consensus_mixture_gate_blocked: bool,
 }
@@ -42,6 +50,7 @@ pub struct DemixParams {
 impl Default for DemixParams {
     fn default() -> Self {
         Self {
+            min_mapq: 20,
             min_qual: 20,
             min_site_depth: 10,
             min_abundance: 0.01,
@@ -49,6 +58,8 @@ impl Default for DemixParams {
             min_pair_depth: 5,
             background_error: 0.0015,
             override_rho: None,
+            novel_header_bits: 48.0,
+            max_clonal_private_snps: 12,
             consensus_mixture_gate_blocked: false,
         }
     }
@@ -68,6 +79,17 @@ pub struct SiteObs {
     pub raw_depth: u32,
     /// Indices into `ContigBarcodeMatrix.lineages` carrying `(pos, alt_base)`; empty for non-barcode novel coding SNVs!
     pub lineage_indices: Vec<usize>,
+}
+
+/// Parsed variant-table observations and provenance metadata (`bircon-call/2`, `bircon-call/1`, or TSV).
+#[derive(Debug, Clone)]
+pub struct VariantTableObservations {
+    pub obs_by_contig: BTreeMap<String, Vec<SiteObs>>,
+    pub rho_estimate: f64,
+    pub primer_scheme_inferred: String,
+    pub library_structure_inferred: String,
+    pub mask_policy: String,
+    pub coverage_assumed_from_median: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -102,6 +124,8 @@ pub struct ContigIdentifiability {
     pub support_gram_condition_number: Option<f64>,
     pub solver_kkt_gap: f64,
     pub solver_converged: bool,
+    #[serde(default)]
+    pub coverage_assumed_from_median: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -135,7 +159,8 @@ pub struct SegmentMixtureResult {
     pub n_residual_transmitted_sites: usize,
     pub verdict: CisTransVerdict,
     pub n_informative_pairs: usize,
-    pub breakpoint_ci: Option<BreakpointInterval>,
+    #[serde(default)]
+    pub breakpoints: Vec<BreakpointInterval>,
     pub identifiability: ContigIdentifiability,
 }
 
@@ -154,6 +179,12 @@ pub struct SegmentConcordance {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MixtureProvenance {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_trs_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invocation_id: Option<String>,
     pub tool_name: String,
     pub tool_version: String,
     pub profile_pack: String,
@@ -164,6 +195,8 @@ pub struct MixtureProvenance {
     pub barcode_matrix_sha256: String,
     pub primer_scheme_inferred: String,
     pub mask_policy: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_mapq: Option<u8>,
 }
 
 /// Top-level `SampleMixtureResult` — sibling of `PrecomputedResult` in `brc-analytics`.
@@ -180,7 +213,8 @@ pub struct SampleMixtureResult {
     pub verdict: CisTransVerdict,
     pub consensus_mixture_gate_blocked: bool,
     pub n_informative_pairs: usize,
-    pub breakpoint_ci: Option<BreakpointInterval>,
+    #[serde(default)]
+    pub breakpoints: Vec<BreakpointInterval>,
     pub identifiability: ContigIdentifiability,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub per_segment: Option<Vec<SegmentMixtureResult>>,
@@ -191,40 +225,51 @@ pub struct SampleMixtureResult {
     pub provenance: MixtureProvenance,
 }
 
+/// Exact Euclidean projection onto the box-capped probability simplex
+/// `{ x in R^m : 0 <= x_i <= cap_i, sum_i x_i == 1 }` via dual bisection `x_i = clamp(y_i - tau, 0.0, cap_i)`.
 fn project_capped_simplex(v: &mut [f64], max_w: &[f64]) {
-    project_onto_simplex(v);
-    for _pass in 0..3 {
-        let mut capped_mass = 0.0;
-        let mut uncapped_idx = Vec::new();
-        let mut any_exceed = false;
-        for i in 0..v.len() {
-            let cap = max_w.get(i).copied().unwrap_or(1.0);
-            if v[i] > cap + 1e-12 {
-                v[i] = cap;
-                capped_mass += cap;
-                any_exceed = true;
-            } else if (v[i] - cap).abs() <= 1e-12 && cap < 1.0 {
-                v[i] = cap;
-                capped_mass += cap;
-            } else {
-                uncapped_idx.push(i);
-            }
+    if v.is_empty() {
+        return;
+    }
+    let caps: Vec<f64> = (0..v.len())
+        .map(|i| max_w.get(i).copied().unwrap_or(1.0).clamp(0.0, 1.0))
+        .collect();
+    for y in v.iter_mut() {
+        if !y.is_finite() {
+            *y = 0.0;
         }
-        if !any_exceed || uncapped_idx.is_empty() {
-            break;
+    }
+    let cap_sum: f64 = caps.iter().sum();
+    if cap_sum <= 1.0 + 1e-15 {
+        for (vi, &ci) in v.iter_mut().zip(caps.iter()) {
+            *vi = ci;
         }
-        let rem = (1.0 - capped_mass).max(0.0);
-        if rem <= 1e-12 {
-            for &i in &uncapped_idx {
-                v[i] = 0.0;
-            }
-            break;
+        return;
+    }
+
+    let mut lo = v
+        .iter()
+        .zip(caps.iter())
+        .map(|(&yi, &ci)| yi - ci)
+        .fold(f64::INFINITY, f64::min)
+        - 1.0;
+    let mut hi = v.iter().copied().fold(f64::NEG_INFINITY, f64::max) + 1.0;
+    for _ in 0..80 {
+        let mid = 0.5 * (lo + hi);
+        let s: f64 = v
+            .iter()
+            .zip(caps.iter())
+            .map(|(&yi, &ci)| (yi - mid).clamp(0.0, ci))
+            .sum();
+        if s > 1.0 {
+            lo = mid;
+        } else {
+            hi = mid;
         }
-        let mut sub: Vec<f64> = uncapped_idx.iter().map(|&i| v[i] / rem).collect();
-        project_onto_simplex(&mut sub);
-        for (k_i, &i) in uncapped_idx.iter().enumerate() {
-            v[i] = sub[k_i] * rem;
-        }
+    }
+    let tau = 0.5 * (lo + hi);
+    for (vi, &ci) in v.iter_mut().zip(caps.iter()) {
+        *vi = (*vi - tau).clamp(0.0, ci);
     }
 }
 
@@ -238,7 +283,6 @@ fn fit_simplex_beta_binomial(
     p_bg: f64,
 ) -> (Vec<f64>, f64) {
     let m = design_cols.len();
-    let n_sites = obs.len();
     let bg = p_bg.clamp(5e-4, 0.02);
     let scale = (1.0 - 2.0 * bg).max(0.90);
     if m == 0 {
@@ -246,9 +290,9 @@ fn fit_simplex_beta_binomial(
     }
     if m == 1 {
         let mut ll = 0.0;
-        for j in 0..n_sites {
-            let p_obs = bg + scale * design_cols[0][j].clamp(0.0, 1.0);
-            ll += beta_binomial_log2_pmf(obs[j].alt_count, obs[j].depth, p_obs, rho);
+        for (s, &col_val) in obs.iter().zip(design_cols[0].iter()) {
+            let p_obs = bg + scale * col_val.clamp(0.0, 1.0);
+            ll += beta_binomial_log2_pmf(s.alt_count, s.depth, p_obs, rho);
         }
         return (vec![1.0], ll);
     }
@@ -258,17 +302,16 @@ fn fit_simplex_beta_binomial(
     let eval_ll_and_grad = |weights: &[f64], grad_out: &mut [f64]| -> f64 {
         grad_out.fill(0.0);
         let mut total_ll = 0.0;
-        for j in 0..n_sites {
+        for (j, s) in obs.iter().enumerate() {
             let mut pj = 0.0;
-            for c in 0..m {
-                pj += weights[c] * design_cols[c][j];
+            for (wt, col) in weights.iter().zip(design_cols.iter()) {
+                pj += *wt * col[j];
             }
             let p_obs = bg + scale * pj.clamp(0.0, 1.0);
-            let (ll_j, d_dp) =
-                beta_binomial_log2_and_grad(obs[j].alt_count, obs[j].depth, p_obs, rho);
+            let (ll_j, d_dp) = beta_binomial_log2_and_grad(s.alt_count, s.depth, p_obs, rho);
             total_ll += ll_j;
-            for c in 0..m {
-                grad_out[c] += d_dp * scale * design_cols[c][j];
+            for (g_c, col) in grad_out.iter_mut().zip(design_cols.iter()) {
+                *g_c += d_dp * scale * col[j];
             }
         }
         total_ll
@@ -276,35 +319,39 @@ fn fit_simplex_beta_binomial(
 
     let mut grad = vec![0.0; m];
     let mut cur_ll = eval_ll_and_grad(&w, &mut grad);
-    let mut step = 0.05;
+    let mut step = 0.1;
 
-    for _iter in 0..160 {
+    for _iter in 0..240 {
         let g_max = grad
             .iter()
             .fold(0.0f64, |acc, &x| acc.max(x.abs()))
             .max(1.0);
         let mut improved = false;
         let mut alpha = step / g_max;
-        for _bt in 0..12 {
-            let mut cand = vec![0.0; m];
-            for c in 0..m {
-                cand[c] = w[c] + alpha * grad[c];
-            }
+        for _bt in 0..14 {
+            let mut cand: Vec<f64> = w
+                .iter()
+                .zip(grad.iter())
+                .map(|(&wc, &gc)| wc + alpha * gc)
+                .collect();
             project_capped_simplex(&mut cand, max_w);
             let mut diff_norm = 0.0;
-            for c in 0..m {
-                diff_norm += (cand[c] - w[c]).abs();
+            let mut dir_deriv = 0.0;
+            for ((&cc, &wc), &gc) in cand.iter().zip(w.iter()).zip(grad.iter()) {
+                let d = cc - wc;
+                diff_norm += d.abs();
+                dir_deriv += gc * d;
             }
-            if diff_norm < 1e-9 {
+            if diff_norm < 1e-12 || dir_deriv <= 1e-12 {
                 break;
             }
             let mut next_grad = vec![0.0; m];
             let cand_ll = eval_ll_and_grad(&cand, &mut next_grad);
-            if cand_ll > cur_ll + 1e-7 {
+            if cand_ll >= cur_ll + 1e-4 * dir_deriv {
                 w = cand;
                 cur_ll = cand_ll;
                 grad = next_grad;
-                step = (step * 1.25).min(2.0);
+                step = (step * 1.25).min(4.0);
                 improved = true;
                 break;
             }
@@ -312,7 +359,7 @@ fn fit_simplex_beta_binomial(
         }
         if !improved {
             step *= 0.5;
-            if step < 1e-7 {
+            if step < 1e-10 {
                 break;
             }
         }
@@ -321,56 +368,351 @@ fn fit_simplex_beta_binomial(
     (w, cur_ll)
 }
 
-/// Compute approximate 95% CIs on fitted simplex abundances from observed Beta-Binomial Fisher information.
+/// Compute 95% profile-likelihood confidence intervals (`Wilks chi^2_{1, 0.95} = 3.8414588`) on the
+/// post-pruned, renormalized winning model:
+/// - `m >= 2`: 1D profile-likelihood CIs re-optimizing nuisance weights over the remaining capped simplex.
+/// - `m == 1`: catalog-invariant single-competitor `max_{B_c in A_l}` profile-likelihood CI.
+#[allow(clippy::too_many_arguments)]
 fn compute_abundance_cis(
     obs: &[SiteObs],
     design_cols: &[Vec<f64>],
+    max_w: &[f64],
     w: &[f64],
+    n_known: usize,
+    alt_competitor_cols: &[&[f64]],
     rho: f64,
+    p_bg: f64,
 ) -> Vec<[f64; 2]> {
     let m = w.len();
-    let mut cis = Vec::with_capacity(m);
-    let eps = 1e-4;
-    for c in 0..m {
-        // Numerical 2nd derivative along simplex tangent `e_c - w`
-        let mut diag_info = 0.0;
-        for j in 0..obs.len() {
-            let mut pj = 0.0;
-            for k in 0..m {
-                pj += w[k] * design_cols[k][j];
+    let k_out = n_known.min(m);
+    if k_out == 0 {
+        return Vec::new();
+    }
+    if obs.is_empty() {
+        return vec![[0.0, 1.0]; k_out];
+    }
+
+    let bg = p_bg.clamp(5e-4, 0.02);
+    let scale = (1.0 - 2.0 * bg).max(0.90);
+    let chi2_half_bits = 3.841458820694124 / (2.0 * std::f64::consts::LN_2);
+
+    if m == 1 {
+        let col0 = &design_cols[0];
+        let mut comp_slices: Vec<&[f64]> = Vec::new();
+        for &bc in alt_competitor_cols {
+            let differs = col0
+                .iter()
+                .zip(bc.iter())
+                .any(|(&a, &b)| (a - b).abs() > 1e-9);
+            if differs
+                && !comp_slices.iter().any(|existing| {
+                    existing
+                        .iter()
+                        .zip(bc.iter())
+                        .all(|(&x, &y)| (x - y).abs() <= 1e-9)
+                })
+            {
+                comp_slices.push(bc);
             }
-            let dir = design_cols[c][j] - pj;
-            if dir.abs() < 1e-9 {
+        }
+        let fallback_col: Vec<f64>;
+        if comp_slices.is_empty() {
+            fallback_col = col0
+                .iter()
+                .map(|&v| if v > 0.5 { 0.0 } else { 1.0 })
+                .collect();
+            comp_slices.push(fallback_col.as_slice());
+        }
+
+        let mut min_lo = 1.0f64;
+        for bc in comp_slices {
+            let mut dist_sites: Vec<(u32, u32, f64, f64, f64)> = Vec::new();
+            for (j, s) in obs.iter().enumerate() {
+                if s.depth == 0 {
+                    continue;
+                }
+                let bl = col0[j].clamp(0.0, 1.0);
+                let bcomp = bc[j].clamp(0.0, 1.0);
+                if (bl - bcomp).abs() > 1e-9 {
+                    let ll1 =
+                        beta_binomial_log2_pmf(s.alt_count, s.depth, bg + scale * bl, rho);
+                    dist_sites.push((s.alt_count, s.depth, bl, bcomp, ll1));
+                }
+            }
+            if dist_sites.is_empty() {
                 continue;
             }
-            let p_plus = (pj + eps * dir).clamp(1e-6, 1.0 - 1e-6);
-            let p_minus = (pj - eps * dir).clamp(1e-6, 1.0 - 1e-6);
-            let (_, g_plus) =
-                beta_binomial_log2_and_grad(obs[j].alt_count, obs[j].depth, p_plus, rho);
-            let (_, g_minus) =
-                beta_binomial_log2_and_grad(obs[j].alt_count, obs[j].depth, p_minus, rho);
-            // Convert bits second derivative to nats (`* ln(2)`):
-            let d2_ln = ((g_plus - g_minus) / (2.0 * eps * dir)).min(0.0) * std::f64::consts::LN_2;
-            diag_info += (-d2_ln) * dir * dir;
+            let delta_bits = |theta: f64| -> f64 {
+                let mut loss = 0.0;
+                for &(kj, dj, bl, bcomp, ll1) in &dist_sites {
+                    let pj = (theta * bl + (1.0 - theta) * bcomp).clamp(0.0, 1.0);
+                    loss += ll1 - beta_binomial_log2_pmf(kj, dj, bg + scale * pj, rho);
+                }
+                loss
+            };
+
+            if delta_bits(0.0) <= chi2_half_bits {
+                min_lo = 0.0;
+                break;
+            }
+            let mut bracket_lo = 0.0;
+            let mut bracket_hi = 1.0;
+            for g in 1..=32 {
+                let tg = (g as f64) / 32.0;
+                if delta_bits(tg) <= chi2_half_bits {
+                    bracket_lo = ((g - 1) as f64) / 32.0;
+                    bracket_hi = tg;
+                    break;
+                }
+            }
+            let mut a = bracket_lo;
+            let mut b = bracket_hi;
+            for _ in 0..28 {
+                let mid = 0.5 * (a + b);
+                if delta_bits(mid) <= chi2_half_bits {
+                    b = mid;
+                } else {
+                    a = mid;
+                }
+            }
+            min_lo = min_lo.min(0.5 * (a + b));
         }
-        let se = if diag_info > 1e-6 {
-            (1.0 / diag_info).sqrt().min(0.5)
+
+        let lo = ((min_lo.clamp(0.0, 1.0)) * 1e4).round() / 1e4;
+        return vec![[lo, 1.0]];
+    }
+
+    let eval_full_ll = |weights: &[f64]| -> f64 {
+        let mut total_ll = 0.0;
+        for (j, s) in obs.iter().enumerate() {
+            let mut pj = 0.0;
+            for (wt, col) in weights.iter().zip(design_cols.iter()) {
+                pj += *wt * col[j];
+            }
+            let p_obs = bg + scale * pj.clamp(0.0, 1.0);
+            total_ll += beta_binomial_log2_pmf(s.alt_count, s.depth, p_obs, rho);
+        }
+        total_ll
+    };
+
+    let ll_hat = eval_full_ll(w);
+    let ll_cut = ll_hat - chi2_half_bits;
+    let mut cis = Vec::with_capacity(k_out);
+
+    for (c, &wc_raw) in w[..k_out].iter().enumerate() {
+        let wc = wc_raw.clamp(0.0, 1.0);
+        let others: Vec<usize> = (0..m).filter(|&i| i != c).collect();
+        let other_cap_sum: f64 = others
+            .iter()
+            .map(|&i| max_w.get(i).copied().unwrap_or(1.0).clamp(0.0, 1.0))
+            .sum();
+        let theta_min = (1.0 - other_cap_sum).max(0.0).min(wc);
+        let theta_max = max_w
+            .get(c)
+            .copied()
+            .unwrap_or(1.0)
+            .clamp(0.0, 1.0)
+            .max(wc);
+
+        let init_rem = (1.0 - wc).max(0.0);
+        let base_u: Vec<f64> = if init_rem > 1e-8 {
+            others.iter().map(|&i| w[i] / init_rem).collect()
         } else {
-            0.05
+            vec![1.0 / (others.len() as f64); others.len()]
         };
-        let lo = ((w[c] - 1.96 * se).clamp(0.0, 1.0) * 1e4).round() / 1e4;
-        let hi = ((w[c] + 1.96 * se).clamp(0.0, 1.0) * 1e4).round() / 1e4;
+
+        let profile_ll = |theta: f64, warm_u: &mut Vec<f64>| -> f64 {
+            if m == 2 {
+                let other_idx = others[0];
+                let mut pair_w = [0.0f64; 2];
+                pair_w[c] = theta;
+                pair_w[other_idx] = (1.0 - theta).clamp(
+                    0.0,
+                    max_w.get(other_idx).copied().unwrap_or(1.0).clamp(0.0, 1.0),
+                );
+                return eval_full_ll(&pair_w);
+            }
+            let rem = (1.0 - theta).max(0.0);
+            if rem <= 1e-12 {
+                let mut only_c = vec![0.0; m];
+                only_c[c] = 1.0;
+                return eval_full_ll(&only_c);
+            }
+            let sub_caps: Vec<f64> = others
+                .iter()
+                .map(|&i| {
+                    (max_w.get(i).copied().unwrap_or(1.0).clamp(0.0, 1.0) / rem).clamp(0.0, 1.0)
+                })
+                .collect();
+            project_capped_simplex(warm_u, &sub_caps);
+
+            let eval_sub = |u_vec: &[f64], grad_u: &mut [f64]| -> f64 {
+                grad_u.fill(0.0);
+                let mut tot = 0.0;
+                for (j, s) in obs.iter().enumerate() {
+                    let mut pj = theta * design_cols[c][j];
+                    for (&u_r, &oi) in u_vec.iter().zip(others.iter()) {
+                        pj += rem * u_r * design_cols[oi][j];
+                    }
+                    let p_obs = bg + scale * pj.clamp(0.0, 1.0);
+                    let (ll_j, d_dp) =
+                        beta_binomial_log2_and_grad(s.alt_count, s.depth, p_obs, rho);
+                    tot += ll_j;
+                    for (g_r, &oi) in grad_u.iter_mut().zip(others.iter()) {
+                        *g_r += d_dp * scale * rem * design_cols[oi][j];
+                    }
+                }
+                tot
+            };
+
+            let mut grad_u = vec![0.0; others.len()];
+            let mut cur_ll = eval_sub(warm_u, &mut grad_u);
+            let mut step = 0.1;
+            for _ in 0..60 {
+                let g_max = grad_u
+                    .iter()
+                    .fold(0.0f64, |acc, &x| acc.max(x.abs()))
+                    .max(1.0);
+                let mut alpha = step / g_max;
+                let mut improved = false;
+                for _ in 0..10 {
+                    let mut cand: Vec<f64> = warm_u
+                        .iter()
+                        .zip(grad_u.iter())
+                        .map(|(&ur, &gr)| ur + alpha * gr)
+                        .collect();
+                    project_capped_simplex(&mut cand, &sub_caps);
+                    let mut diff = 0.0;
+                    let mut dir_d = 0.0;
+                    for ((&cr, &ur), &gr) in cand.iter().zip(warm_u.iter()).zip(grad_u.iter()) {
+                        let d = cr - ur;
+                        diff += d.abs();
+                        dir_d += gr * d;
+                    }
+                    if diff < 1e-10 || dir_d <= 1e-10 {
+                        break;
+                    }
+                    let mut next_g = vec![0.0; others.len()];
+                    let cand_ll = eval_sub(&cand, &mut next_g);
+                    if cand_ll >= cur_ll + 1e-4 * dir_d {
+                        *warm_u = cand;
+                        cur_ll = cand_ll;
+                        grad_u = next_g;
+                        step = (step * 1.25).min(2.0);
+                        improved = true;
+                        break;
+                    }
+                    alpha *= 0.4;
+                }
+                if !improved {
+                    step *= 0.5;
+                    if step < 1e-8 {
+                        break;
+                    }
+                }
+            }
+            cur_ll
+        };
+
+        // Lower bound search in `[theta_min, wc]`
+        let lo_val = if wc <= theta_min + 1e-9 {
+            theta_min
+        } else {
+            let mut u_lo = base_u.clone();
+            let mut delta = 0.005f64;
+            let mut prev_inside = wc;
+            let mut bracket_out: Option<f64> = None;
+            loop {
+                let cand = (wc - delta).max(theta_min);
+                if profile_ll(cand, &mut u_lo) >= ll_cut {
+                    prev_inside = cand;
+                    if cand <= theta_min + 1e-12 {
+                        break;
+                    }
+                    delta *= 2.0;
+                } else {
+                    bracket_out = Some(cand);
+                    break;
+                }
+            }
+            if let Some(mut a) = bracket_out {
+                let mut b = prev_inside;
+                for _ in 0..20 {
+                    let mid = 0.5 * (a + b);
+                    if profile_ll(mid, &mut u_lo) >= ll_cut {
+                        b = mid;
+                    } else {
+                        a = mid;
+                    }
+                }
+                0.5 * (a + b)
+            } else {
+                theta_min
+            }
+        };
+
+        // Upper bound search in `[wc, theta_max]`
+        let hi_val = if wc + 1e-9 >= theta_max {
+            theta_max
+        } else {
+            let mut u_hi = base_u;
+            let mut delta = 0.005f64;
+            let mut prev_inside = wc;
+            let mut bracket_out: Option<f64> = None;
+            loop {
+                let cand = (wc + delta).min(theta_max);
+                if profile_ll(cand, &mut u_hi) >= ll_cut {
+                    prev_inside = cand;
+                    if cand + 1e-12 >= theta_max {
+                        break;
+                    }
+                    delta *= 2.0;
+                } else {
+                    bracket_out = Some(cand);
+                    break;
+                }
+            }
+            if let Some(mut b) = bracket_out {
+                let mut a = prev_inside;
+                for _ in 0..20 {
+                    let mid = 0.5 * (a + b);
+                    if profile_ll(mid, &mut u_hi) >= ll_cut {
+                        a = mid;
+                    } else {
+                        b = mid;
+                    }
+                }
+                0.5 * (a + b)
+            } else {
+                theta_max
+            }
+        };
+
+        let wc_disp = (wc * 1e4).round() / 1e4;
+        let lo = (((lo_val.clamp(0.0, 1.0)) * 1e4).round() / 1e4).min(wc_disp);
+        let hi = (((hi_val.clamp(0.0, 1.0)) * 1e4).round() / 1e4).max(wc_disp);
         cis.push([lo, hi]);
     }
     cis
 }
 
+fn monotone_residual_code_bits_with_header(
+    coding_space: usize,
+    n_sites: usize,
+    n_u: usize,
+    freq_param_bits_sum: f64,
+    rissanen_param_bits: f64,
+    novel_header_bits: f64,
+) -> f64 {
+    if n_u == 0 {
+        return novel_header_bits + rissanen_param_bits;
+    }
+    let g_eff = coding_space.max(2 * n_sites + 4).max(2 * n_u + 4);
+    novel_header_bits + log2_binom(g_eff, n_u) + freq_param_bits_sum + rissanen_param_bits
+}
+
 /// Strictly monotone Rissanen code length (in bits) for transmitting a novel haplotype column with
-/// `n_u` active continuous per-position allele frequencies (`f_j in (0, 1]`) across coding space `coding_space`:
-///   `C_res(U, f_U) = log2 C(max(coding_space, 2*n_sites + 4), |U|) + sum_{j in U} 0.5*log2(d_eff_j) + 0.5*log2(N_eff)`
-/// Clamping `g_eff >= 2 * n_sites + 4` guarantees `log2 C(g_eff, |U|)` is strictly monotone increasing
-/// for every `0 <= |U| <= n_sites`, and `sum_{j in U} 0.5*log2(d_eff_j)` charges explicitly for WHAT
-/// continuous frequency is transmitted at each active site (`DESIGN.md:146`).
+/// `n_u` active continuous per-position allele frequencies (`f_j in (0, 1]`) across coding space `coding_space`.
 pub fn monotone_residual_code_bits(
     coding_space: usize,
     n_sites: usize,
@@ -378,13 +720,16 @@ pub fn monotone_residual_code_bits(
     freq_param_bits_sum: f64,
     rissanen_param_bits: f64,
 ) -> f64 {
-    const NOVEL_HEADER_BITS: f64 = 48.0;
-    if n_u == 0 {
-        return NOVEL_HEADER_BITS + rissanen_param_bits;
-    }
-    let g_eff = coding_space.max(2 * n_sites + 4).max(2 * n_u + 4);
-    NOVEL_HEADER_BITS + log2_binom(g_eff, n_u) + freq_param_bits_sum + rissanen_param_bits
+    monotone_residual_code_bits_with_header(
+        coding_space,
+        n_sites,
+        n_u,
+        freq_param_bits_sum,
+        rissanen_param_bits,
+        48.0,
+    )
 }
+
 fn equivalence_class_id_for_members(members: &[String]) -> String {
     let mut sorted = members.to_vec();
     sorted.sort();
@@ -394,6 +739,7 @@ fn equivalence_class_id_for_members(members: &[String]) -> String {
     format!("cls_{}", &hex[..8])
 }
 
+#[allow(clippy::needless_range_loop)]
 fn symmetric_eigenvalues_jacobi(mut a: Vec<Vec<f64>>) -> Vec<f64> {
     let n = a.len();
     if n == 0 {
@@ -448,6 +794,8 @@ fn symmetric_eigenvalues_jacobi(mut a: Vec<Vec<f64>>) -> Vec<f64> {
     (0..n).map(|i| a[i][i]).collect()
 }
 
+/// Exact Frank-Wolfe linear-maximization-oracle (LMO) duality / KKT stationarity gap per site on the
+/// capped probability simplex `{ s : 0 <= s_c <= cap_c, sum_c s_c == 1 }`.
 fn compute_simplex_kkt_gap(
     obs: &[SiteObs],
     design_cols: &[Vec<f64>],
@@ -463,39 +811,118 @@ fn compute_simplex_kkt_gap(
     let bg = p_bg.clamp(5e-4, 0.02);
     let scale = (1.0 - 2.0 * bg).max(0.90);
     let mut grad = vec![0.0f64; m];
-    for j in 0..obs.len() {
+    for (j, s) in obs.iter().enumerate() {
         let mut pj = 0.0;
-        for c in 0..m {
-            pj += w[c] * design_cols[c][j];
+        for (wt, col) in w.iter().zip(design_cols.iter()) {
+            pj += *wt * col[j];
         }
         let p_obs = bg + scale * pj.clamp(0.0, 1.0);
-        let (_, d_dp) = beta_binomial_log2_and_grad(obs[j].alt_count, obs[j].depth, p_obs, rho);
-        for c in 0..m {
-            grad[c] += d_dp * scale * design_cols[c][j];
+        let (_, d_dp) = beta_binomial_log2_and_grad(s.alt_count, s.depth, p_obs, rho);
+        for (gc, col) in grad.iter_mut().zip(design_cols.iter()) {
+            *gc += d_dp * scale * col[j];
         }
     }
-    let mut free_mass = 0.0f64;
-    let mut wg_sum = 0.0f64;
-    for c in 0..m {
-        let cap = max_w.get(c).copied().unwrap_or(1.0);
-        if w[c] > 1e-8 && w[c] < cap - 1e-6 {
-            free_mass += w[c];
-            wg_sum += w[c] * grad[c];
+
+    let mut order: Vec<usize> = (0..m).collect();
+    order.sort_by(|&a, &b| {
+        grad[b]
+            .partial_cmp(&grad[a])
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    let mut rem = 1.0f64;
+    let mut lmo_dot = 0.0f64;
+    for idx in order {
+        let cap = max_w.get(idx).copied().unwrap_or(1.0).clamp(0.0, 1.0);
+        let take = rem.min(cap);
+        lmo_dot += take * grad[idx];
+        rem = (rem - take).max(0.0);
+        if rem <= 1e-15 {
+            break;
         }
     }
-    if free_mass <= 1e-8 {
-        return 0.0;
+
+    let w_dot: f64 = w.iter().zip(grad.iter()).map(|(&wi, &gi)| wi * gi).sum();
+    let fw_gap = (lmo_dot - w_dot).max(0.0);
+    let per_site = fw_gap / (obs.len() as f64);
+    (per_site * 1e9).round() / 1e9
+}
+
+struct ClonalSublineageEval {
+    col: Vec<f64>,
+    n_priv: usize,
+    model_bits: f64,
+    data_bits: f64,
+    total_bits: f64,
+}
+
+/// Shared clonal-sublineage MDL scorer (`>= 90%` ancestral defining allele retention + `1..=max_clonal_private_snps`
+/// fixed `af >= 0.85` binary `col[j] = 1.0` private branch SNPs with `priv_freq_bits = 0.0`).
+#[allow(clippy::too_many_arguments)]
+fn evaluate_clonal_sublineage_candidate(
+    obs: &[SiteObs],
+    base_col: &[f64],
+    total_l: usize,
+    g_eff: usize,
+    rissanen_param_bits: f64,
+    rho: f64,
+    p_bg: f64,
+    max_clonal_private_snps: usize,
+) -> Option<ClonalSublineageEval> {
+    if max_clonal_private_snps == 0 {
+        return None;
     }
-    let lam = wg_sum / free_mass;
-    let mut max_viol = 0.0f64;
-    for c in 0..m {
-        let cap = max_w.get(c).copied().unwrap_or(1.0);
-        if w[c] < cap - 1e-6 {
-            max_viol = max_viol.max(grad[c] - lam);
+    let mut n_def_cov = 0usize;
+    let mut n_def_ret = 0usize;
+    for (s, &bval) in obs.iter().zip(base_col.iter()) {
+        if bval > 0.5 && s.depth >= 20 {
+            n_def_cov += 1;
+            if (s.alt_count as f64) / (s.depth as f64) >= 0.50 {
+                n_def_ret += 1;
+            }
         }
     }
-    let per_site = max_viol / (obs.len() as f64);
-    ((per_site.max(0.0)) * 1e9).round() / 1e9
+    if n_def_cov < 8 || n_def_ret * 10 < n_def_cov * 9 {
+        return None;
+    }
+
+    let scale_bg = (1.0 - 2.0 * p_bg).max(0.90);
+    let marginal_idx_bits = log2_binom(g_eff, 1).max(10.0);
+    let mut col = base_col.to_vec();
+    let mut n_priv = 0usize;
+    for (j, s) in obs.iter().enumerate() {
+        if col[j] > 0.5 || s.depth < 20 {
+            continue;
+        }
+        let af = (s.alt_count as f64) / (s.depth as f64);
+        if af < 0.85 {
+            continue;
+        }
+        let cost0 = -beta_binomial_log2_pmf(s.alt_count, s.depth, p_bg, rho);
+        let p1 = p_bg + scale_bg;
+        let cost1 = marginal_idx_bits - beta_binomial_log2_pmf(s.alt_count, s.depth, p1, rho);
+        if cost1 + 2.0 < cost0 {
+            col[j] = 1.0;
+            n_priv += 1;
+        }
+    }
+    if n_priv == 0 || n_priv > max_clonal_private_snps {
+        return None;
+    }
+
+    let priv_freq_bits = 0.0f64;
+    let cols = vec![col.clone()];
+    let (_, ll_bits) = fit_simplex_beta_binomial(obs, &cols, &[1.0], rho, p_bg);
+    let model_bits =
+        log2_binom(total_l, 1) + rissanen_param_bits + log2_binom(g_eff, n_priv) + priv_freq_bits;
+    let data_bits = -ll_bits;
+    Some(ClonalSublineageEval {
+        col,
+        n_priv,
+        model_bits,
+        data_bits,
+        total_bits: model_bits + data_bits,
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -511,6 +938,24 @@ pub struct MdlSolution {
     pub solver_kkt_gap: f64,
 }
 
+#[derive(Clone)]
+enum WinningModelKind {
+    KnownOnly,
+    ClonalSublineage { col: Vec<f64>, n_priv: usize },
+    WithResidual { f_col: Vec<f64>, n_u: usize },
+}
+
+#[derive(Clone)]
+struct InternalMdlCandidate {
+    support: Vec<usize>,
+    known_thetas: Vec<f64>,
+    residual_mass: f64,
+    total_bits: f64,
+    model_bits: f64,
+    data_bits: f64,
+    kind: WinningModelKind,
+}
+
 /// Core MDL solver on a single contig/segment.
 pub fn solve_contig_mdl(
     matrix: &ContigBarcodeMatrix,
@@ -518,7 +963,10 @@ pub fn solve_contig_mdl(
     rho: f64,
     params: &DemixParams,
 ) -> MdlSolution {
-    let total_l = matrix.total_lineages_searched.max(matrix.lineages.len()).max(1);
+    let total_l = matrix
+        .total_lineages_searched
+        .max(matrix.lineages.len())
+        .max(1);
     let n_lin = matrix.lineages.len();
     let n_sites = obs.len();
     let coding_space = ((matrix.coding_end.saturating_sub(matrix.coding_start) + 1) as usize)
@@ -541,7 +989,6 @@ pub fn solve_contig_mdl(
 
     let p_bg = params.background_error.clamp(5e-4, 0.02);
     let scale_bg = (1.0 - 2.0 * p_bg).max(0.90);
-    // Effective Beta-Binomial Fisher sample size across evaluated barcode loci
     let site_d_eff: Vec<f64> = obs
         .iter()
         .map(|s| {
@@ -562,11 +1009,7 @@ pub fn solve_contig_mdl(
         }
     }
 
-    // Identifiability guard for reference-identical ancestral columns (`n_defining_alleles == 0`, e.g. SC2 `B`):
-    // An all-zero column has zero derived markers and can otherwise act as a reference-matching slack sink
-    // when amplicons dip slightly below 1.0. If universal post-reference trunk sites exist (shared by >=90%
-    // of derived lineages, e.g. SC2 `C3037T`, `C14408T`, `A23403G`) and their median reference allele fraction
-    // is `< 0.02`, the ancestral reference lineage is physically absent and excluded from candidate supports!
+    // Identifiability guard for reference-identical ancestral columns (`n_defining_alleles == 0`, e.g. SC2 `B`)
     let mut excluded_zero_col = vec![false; n_lin];
     let mut max_zero_col_theta = vec![1.0f64; n_lin];
     let non_zero_lins: Vec<usize> = (0..n_lin)
@@ -578,7 +1021,10 @@ pub fn solve_contig_mdl(
             if s.depth < 20 {
                 continue;
             }
-            let carriers = non_zero_lins.iter().filter(|&&l| b_cols[l][j] > 0.5).count();
+            let carriers = non_zero_lins
+                .iter()
+                .filter(|&&l| b_cols[l][j] > 0.5)
+                .count();
             if carriers == non_zero_lins.len() {
                 let ref_frac = 1.0 - ((s.alt_count as f64) / (s.depth as f64));
                 trunk_ref_fracs.push(ref_frac.clamp(0.0, 1.0));
@@ -587,113 +1033,70 @@ pub fn solve_contig_mdl(
         if !trunk_ref_fracs.is_empty() {
             trunk_ref_fracs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
             let med_ref = trunk_ref_fracs[trunk_ref_fracs.len() / 2];
-            for l in 0..n_lin {
-                if matrix.lineages[l].n_defining_alleles == 0 {
+            for ((lin_entry, ex_flag), max_th) in matrix
+                .lineages
+                .iter()
+                .zip(excluded_zero_col.iter_mut())
+                .zip(max_zero_col_theta.iter_mut())
+            {
+                if lin_entry.n_defining_alleles == 0 {
                     if med_ref < 0.05 {
-                        excluded_zero_col[l] = true;
-                        max_zero_col_theta[l] = 0.0;
+                        *ex_flag = true;
+                        *max_th = 0.0;
                     } else {
-                        max_zero_col_theta[l] = (med_ref + 0.04).min(1.0);
+                        *max_th = (med_ref + 0.04).min(1.0);
                     }
                 }
             }
         }
     }
 
-    // Helper: evaluate known-only support `S`
-    let eval_known_support = |supp: &[usize]| -> MdlSolution {
+    // Inner evaluators: NO profile-likelihood CI or KKT gap computation inside search loops (`H5`)!
+    let eval_known_support = |supp: &[usize]| -> InternalMdlCandidate {
         let cols: Vec<Vec<f64>> = supp.iter().map(|&l| b_cols[l].clone()).collect();
         let max_w: Vec<f64> = supp.iter().map(|&l| max_zero_col_theta[l]).collect();
         let (w, ll_bits) = fit_simplex_beta_binomial(obs, &cols, &max_w, rho, p_bg);
         let k = supp.len();
         let model_bits = log2_binom(total_l, k) + (k as f64) * rissanen_param_bits;
         let data_bits = -ll_bits;
-        let cis = compute_abundance_cis(obs, &cols, &w, rho);
-        let kkt_gap = compute_simplex_kkt_gap(obs, &cols, &max_w, &w, rho, p_bg);
-        MdlSolution {
+        InternalMdlCandidate {
             support: supp.to_vec(),
             known_thetas: w,
-            known_cis: cis,
             residual_mass: 0.0,
-            n_residual_sites: 0,
             total_bits: model_bits + data_bits,
             model_bits,
             data_bits,
-            solver_kkt_gap: kkt_gap,
+            kind: WinningModelKind::KnownOnly,
         }
     };
 
-    // Helper: evaluate clonal descendant sublineage of a single known clade `l` (`theta_l = 1.0`),
-    // where `>= 90%` of `l`'s defining alleles are fixed in the sample AND `<= 12` derived branch SNPs
-    // (`b_cols[l][j] == 0.0`, `AF_j >= 0.70`) sit in cis on top of `l` (e.g. `AY.4` descending from `B.1.617.2`).
     let g_eff = coding_space.max(2 * n_sites + 4);
-    let eval_clonal_sublineage = |l: usize| -> Option<MdlSolution> {
-        let mut n_def_cov = 0usize;
-        let mut n_def_ret = 0usize;
-        for (j, s) in obs.iter().enumerate() {
-            if b_cols[l][j] > 0.5 && s.depth >= 20 {
-                n_def_cov += 1;
-                if (s.alt_count as f64) / (s.depth as f64) >= 0.50 {
-                    n_def_ret += 1;
-                }
-            }
-        }
-        if n_def_cov < 8 || n_def_ret * 10 < n_def_cov * 9 {
-            return None;
-        }
-        let mut col = b_cols[l].clone();
-        let mut branch_gains: Vec<(f64, usize, f64, f64)> = Vec::new();
-        let marginal_idx_bits = (log2_binom(g_eff, 1)).max(10.0);
-        for (j, s) in obs.iter().enumerate() {
-            if col[j] > 0.5 || s.depth < 20 {
-                continue;
-            }
-            let af = (s.alt_count as f64) / (s.depth as f64);
-            if af < 0.70 {
-                continue;
-            }
-            let p0 = p_bg;
-            let p1 = p_bg + scale_bg * af.clamp(0.70, 1.0);
-            let cost0 = -beta_binomial_log2_pmf(s.alt_count, s.depth, p0, rho);
-            let f_bits = 0.5 * site_d_eff[j].log2();
-            let cost1 = marginal_idx_bits + f_bits - beta_binomial_log2_pmf(s.alt_count, s.depth, p1, rho);
-            if cost1 + 2.0 < cost0 {
-                branch_gains.push((cost0 - cost1, j, af.clamp(0.70, 1.0), f_bits));
-            }
-        }
-        if branch_gains.is_empty() || branch_gains.len() > 12 {
-            return None;
-        }
-        let mut n_priv = 0usize;
-        let mut priv_freq_bits = 0.0f64;
-        for &(_gain, j, af_val, f_bits) in &branch_gains {
-            col[j] = af_val;
-            n_priv += 1;
-            priv_freq_bits += f_bits;
-        }
-        let cols = vec![col];
-        let (_, ll_bits) = fit_simplex_beta_binomial(obs, &cols, &[1.0], rho, p_bg);
-        let cis = compute_abundance_cis(obs, &cols, &[1.0], rho);
-        let model_bits = log2_binom(total_l, 1)
-            + rissanen_param_bits
-            + log2_binom(g_eff, n_priv)
-            + priv_freq_bits;
-        let data_bits = -ll_bits;
-        Some(MdlSolution {
+    let eval_clonal_sublineage = |l: usize| -> Option<InternalMdlCandidate> {
+        let cs = evaluate_clonal_sublineage_candidate(
+            obs,
+            &b_cols[l],
+            total_l,
+            g_eff,
+            rissanen_param_bits,
+            rho,
+            p_bg,
+            params.max_clonal_private_snps,
+        )?;
+        Some(InternalMdlCandidate {
             support: vec![l],
             known_thetas: vec![1.0],
-            known_cis: cis,
             residual_mass: 0.0,
-            n_residual_sites: n_priv,
-            total_bits: model_bits + data_bits,
-            model_bits,
-            data_bits,
-            solver_kkt_gap: 0.0,
+            total_bits: cs.total_bits,
+            model_bits: cs.model_bits,
+            data_bits: cs.data_bits,
+            kind: WinningModelKind::ClonalSublineage {
+                col: cs.col,
+                n_priv: cs.n_priv,
+            },
         })
     };
 
-    // Helper: evaluate support `S` + synthetic continuous-frequency novel haplotype column (`f_col[j] in [0.0, 1.0]`, DESIGN.md:146)
-    let eval_with_residual = |supp: &[usize], init_res: f64| -> MdlSolution {
+    let eval_with_residual = |supp: &[usize], init_res: f64| -> InternalMdlCandidate {
         let k = supp.len();
         let mut f_col = vec![0.0f64; n_sites];
 
@@ -702,22 +1105,25 @@ pub fn solve_contig_mdl(
         } else {
             vec![(1.0 - init_res) / (k as f64); k]
         };
-        let mut cur_res_w = if k == 0 { 1.0 } else { init_res.clamp(0.05, 0.95) };
+        let mut cur_res_w = if k == 0 {
+            1.0
+        } else {
+            init_res.clamp(0.05, 0.95)
+        };
         let mut cur_nu = 0usize;
 
         for _outer in 0..5 {
-            // Strictly positive marginal locus-index bits at current `cur_nu`
             let marginal_idx_bits =
                 (log2_binom(g_eff, cur_nu + 1) - log2_binom(g_eff, cur_nu)).max(6.0);
 
             let mut next_nu = 0usize;
-            for j in 0..n_sites {
+            for (j, (s, &d_eff_j)) in obs.iter().zip(site_d_eff.iter()).enumerate() {
                 let mut qj = 0.0;
-                for (idx, &l) in supp.iter().enumerate() {
-                    qj += cur_known_w[idx] * b_cols[l][j];
+                for (&kw, &l) in cur_known_w.iter().zip(supp.iter()) {
+                    qj += kw * b_cols[l][j];
                 }
-                let kj = obs[j].alt_count;
-                let dj = obs[j].depth;
+                let kj = s.alt_count;
+                let dj = s.depth;
                 if dj == 0 || cur_res_w <= 1e-4 {
                     f_col[j] = 0.0;
                     continue;
@@ -725,10 +1131,9 @@ pub fn solve_contig_mdl(
                 let p0 = p_bg + scale_bg * qj.clamp(0.0, 1.0);
                 let cost0 = -beta_binomial_log2_pmf(kj, dj, p0, rho);
 
-                // Optimal continuous residual frequency `f_j in (0, 1]` at site `j`
                 let obs_af = (kj as f64) / (dj as f64);
                 let f_plug = ((obs_af - qj) / cur_res_w.max(0.02)).clamp(0.02, 1.0);
-                let freq_param_bits = 0.5 * site_d_eff[j].log2();
+                let freq_param_bits = 0.5 * d_eff_j.log2();
                 let mut best_f = 0.0;
                 let mut best_cost1 = f64::INFINITY;
                 for &f_cand in &[
@@ -755,7 +1160,6 @@ pub fn solve_contig_mdl(
             }
             cur_nu = next_nu;
 
-            // 2. Refit simplex weights `(theta_S, theta_res)` holding continuous `f_col` fixed
             if k == 0 {
                 cur_res_w = 1.0;
             } else {
@@ -774,76 +1178,75 @@ pub fn solve_contig_mdl(
 
         let mut n_u = 0usize;
         let mut freq_bits_sum = 0.0f64;
-        for j in 0..n_sites {
-            if f_col[j] > 1e-4 {
+        for (&fj, &d_eff_j) in f_col.iter().zip(site_d_eff.iter()) {
+            if fj > 1e-4 {
                 n_u += 1;
-                freq_bits_sum += 0.5 * site_d_eff[j].log2();
+                freq_bits_sum += 0.5 * d_eff_j.log2();
             }
         }
         let res_code_bits = if cur_res_w > 1e-4 && n_u > 0 {
-            monotone_residual_code_bits(
+            monotone_residual_code_bits_with_header(
                 coding_space,
                 n_sites,
                 n_u,
                 freq_bits_sum,
                 rissanen_param_bits,
+                params.novel_header_bits,
             )
         } else {
-            monotone_residual_code_bits(coding_space, n_sites, 0, 0.0, rissanen_param_bits)
+            monotone_residual_code_bits_with_header(
+                coding_space,
+                n_sites,
+                0,
+                0.0,
+                rissanen_param_bits,
+                params.novel_header_bits,
+            )
         };
 
         let mut cols: Vec<Vec<f64>> = supp.iter().map(|&l| b_cols[l].clone()).collect();
-        cols.push(f_col);
+        cols.push(f_col.clone());
         let max_w: Vec<f64> = supp
             .iter()
             .map(|&l| max_zero_col_theta[l])
             .chain(std::iter::once(1.0))
             .collect();
         let (w_all, ll_bits) = fit_simplex_beta_binomial(obs, &cols, &max_w, rho, p_bg);
-        let cis_all = compute_abundance_cis(obs, &cols, &w_all, rho);
 
-        let model_bits =
-            log2_binom(total_l, k) + (k as f64) * rissanen_param_bits + res_code_bits;
+        let model_bits = log2_binom(total_l, k) + (k as f64) * rissanen_param_bits + res_code_bits;
         let data_bits = -ll_bits;
 
-        let kkt_gap = compute_simplex_kkt_gap(obs, &cols, &max_w, &w_all, rho, p_bg);
-        MdlSolution {
+        InternalMdlCandidate {
             support: supp.to_vec(),
             known_thetas: w_all[..k].to_vec(),
-            known_cis: cis_all[..k].to_vec(),
             residual_mass: w_all[k],
-            n_residual_sites: n_u,
             total_bits: model_bits + data_bits,
             model_bits,
             data_bits,
-            solver_kkt_gap: kkt_gap,
+            kind: WinningModelKind::WithResidual { f_col, n_u },
         }
     };
 
     // Step 1: Forward stepwise selection over known lineages `1..=max_support`.
-    // Every admitted lineage in a candidate `k`-component model MUST retain non-collapsed simplex weight
-    // `>= params.min_abundance` so forward selection genuinely halts before `max_support` on low-complexity
-    // mixtures rather than accumulating sub-1% noise components and hiding them post-hoc!
-    let mut best_known: Option<MdlSolution> = None;
+    let mut best_known: Option<InternalMdlCandidate> = None;
     let mut active_supp: Vec<usize> = Vec::new();
     let mut forward_path: Vec<Vec<usize>> = vec![Vec::new()];
 
     for _step in 0..params.max_support.min(n_lin) {
-        let mut best_cand: Option<MdlSolution> = None;
-        for l in 0..n_lin {
-            if active_supp.contains(&l) || excluded_zero_col[l] {
+        let mut best_cand: Option<InternalMdlCandidate> = None;
+        for (l, &is_excl) in excluded_zero_col.iter().enumerate() {
+            if active_supp.contains(&l) || is_excl {
                 continue;
             }
             let mut trial = active_supp.clone();
             trial.push(l);
             let sol = eval_known_support(&trial);
-            // Require every component in `trial` to carry supported simplex mass `>= min_abundance`
             if trial.len() > 1 && sol.known_thetas.iter().any(|&w| w < params.min_abundance) {
                 continue;
             }
             if best_cand
                 .as_ref()
-                .map_or(true, |b| sol.total_bits < b.total_bits)
+                .is_none_or(|b| sol.total_bits < b.total_bits)
             {
                 best_cand = Some(sol);
             }
@@ -851,7 +1254,7 @@ pub fn solve_contig_mdl(
         let Some(cand) = best_cand else { break };
         if best_known
             .as_ref()
-            .map_or(true, |b| cand.total_bits + 1e-6 < b.total_bits)
+            .is_none_or(|b| cand.total_bits + 1e-6 < b.total_bits)
         {
             active_supp = cand.support.clone();
             forward_path.push(active_supp.clone());
@@ -861,13 +1264,13 @@ pub fn solve_contig_mdl(
         }
     }
 
-    // Backward pruning pass on known-only support (removes any stepping-stone ancestor whose weight collapsed)
+    // Backward pruning pass on known-only support
     if let Some(mut bk) = best_known {
         loop {
             if bk.support.len() <= 1 {
                 break;
             }
-            let mut improved_drop: Option<MdlSolution> = None;
+            let mut improved_drop: Option<InternalMdlCandidate> = None;
             for drop_i in 0..bk.support.len() {
                 let mut sub = bk.support.clone();
                 sub.remove(drop_i);
@@ -875,7 +1278,7 @@ pub fn solve_contig_mdl(
                 if sol.total_bits + 1e-6 < bk.total_bits
                     && improved_drop
                         .as_ref()
-                        .map_or(true, |d| sol.total_bits < d.total_bits)
+                        .is_none_or(|d| sol.total_bits < d.total_bits)
                 {
                     improved_drop = Some(sol);
                 }
@@ -890,19 +1293,23 @@ pub fn solve_contig_mdl(
         best_known = Some(bk);
     }
 
-    let mut global_best = best_known.unwrap_or_else(|| eval_known_support(&[0]));
-    for l in 0..n_lin {
-        if !excluded_zero_col[l] {
-            if let Some(sub_sol) = eval_clonal_sublineage(l) {
-                if sub_sol.total_bits + 1e-6 < global_best.total_bits {
-                    global_best = sub_sol;
-                }
-            }
+    let fallback_l = excluded_zero_col
+        .iter()
+        .position(|&ex| !ex)
+        .unwrap_or(0);
+    let mut global_best = best_known.unwrap_or_else(|| eval_known_support(&[fallback_l]));
+    for (l, &is_excl) in excluded_zero_col.iter().enumerate() {
+        if is_excl {
+            continue;
+        }
+        if let Some(sub_sol) =
+            eval_clonal_sublineage(l).filter(|s| s.total_bits + 1e-6 < global_best.total_bits)
+        {
+            global_best = sub_sol;
         }
     }
 
-    // Step 2: Evaluate residual/novel haplotype candidates (`S = []` pure OOD + `S` along forward/pruned path)
-    // Deduplicate supports to test
+    // Step 2: Evaluate residual/novel haplotype candidates
     let mut tested_supps: BTreeSet<Vec<usize>> = BTreeSet::new();
     for mut s in forward_path {
         s.sort_unstable();
@@ -917,19 +1324,19 @@ pub fn solve_contig_mdl(
             }
         }
     }
-    // Also check if dropping tiny-weight known lineages from a winning residual solution reduces MDL further
     if global_best.residual_mass >= params.min_abundance && !global_best.support.is_empty() {
         loop {
-            let mut better_res: Option<MdlSolution> = None;
-            for i in 0..global_best.support.len() {
-                if global_best.known_thetas[i] < 0.05 {
+            let mut better_res: Option<InternalMdlCandidate> = None;
+            for (i, &kw) in global_best.known_thetas.iter().enumerate() {
+                if kw < 0.05 {
                     let mut sub = global_best.support.clone();
                     sub.remove(i);
-                    let sol = eval_with_residual(&sub, global_best.residual_mass.clamp(0.1, 0.95));
+                    let sol =
+                        eval_with_residual(&sub, global_best.residual_mass.clamp(0.1, 0.95));
                     if sol.total_bits + 1e-6 < global_best.total_bits
                         && better_res
                             .as_ref()
-                            .map_or(true, |b| sol.total_bits < b.total_bits)
+                            .is_none_or(|b| sol.total_bits < b.total_bits)
                     {
                         better_res = Some(sol);
                     }
@@ -943,38 +1350,121 @@ pub fn solve_contig_mdl(
         }
     }
 
-    // Filter out trace numerical noise `< min_abundance` and renormalize reported known weights if residual==0
+    // Filter out trace numerical noise `< min_abundance` and renormalize post-pruned weights
     let mut filt_supp = Vec::new();
-    let mut filt_w = Vec::new();
-    let mut filt_ci = Vec::new();
-    for i in 0..global_best.support.len() {
-        if global_best.known_thetas[i] >= params.min_abundance {
-            filt_supp.push(global_best.support[i]);
-            filt_w.push(global_best.known_thetas[i]);
-            filt_ci.push(global_best.known_cis[i]);
+    let mut filt_w_raw = Vec::new();
+    for (&l, &th) in global_best.support.iter().zip(global_best.known_thetas.iter()) {
+        if th >= params.min_abundance {
+            filt_supp.push(l);
+            filt_w_raw.push(th);
         }
     }
-    let mut res_mass = if global_best.residual_mass >= params.min_abundance {
+    let res_raw = if global_best.residual_mass >= params.min_abundance {
         global_best.residual_mass
     } else {
         0.0
     };
-    let tot_mass: f64 = filt_w.iter().sum::<f64>() + res_mass;
-    if tot_mass > 0.0 {
-        for x in &mut filt_w {
-            *x = ((*x / tot_mass) * 1e4).round() / 1e4;
-        }
-        res_mass = ((res_mass / tot_mass) * 1e4).round() / 1e4;
-    }
+    let any_pruned = filt_supp.len() != global_best.support.len()
+        || ((res_raw == 0.0) != (global_best.residual_mass == 0.0));
 
-    global_best.support = filt_supp;
-    global_best.known_thetas = filt_w;
-    global_best.known_cis = filt_ci;
-    global_best.residual_mass = res_mass;
-    if res_mass == 0.0 {
-        global_best.n_residual_sites = 0;
+    let (final_cols, final_max_w, w_exact, n_residual_sites) = match &global_best.kind {
+        WinningModelKind::ClonalSublineage { col, n_priv } if filt_supp.len() == 1 => {
+            (vec![col.clone()], vec![1.0], vec![1.0], *n_priv)
+        }
+        WinningModelKind::WithResidual { f_col, n_u } if res_raw > 0.0 => {
+            let mut cols: Vec<Vec<f64>> = filt_supp.iter().map(|&l| b_cols[l].clone()).collect();
+            cols.push(f_col.clone());
+            let max_w: Vec<f64> = filt_supp
+                .iter()
+                .map(|&l| max_zero_col_theta[l])
+                .chain(std::iter::once(1.0))
+                .collect();
+            let w_ex = if filt_supp.is_empty() {
+                vec![1.0]
+            } else if any_pruned {
+                fit_simplex_beta_binomial(obs, &cols, &max_w, rho, p_bg).0
+            } else {
+                let tot: f64 = filt_w_raw.iter().sum::<f64>() + res_raw;
+                let mut v: Vec<f64> = filt_w_raw.iter().map(|&x| x / tot).collect();
+                v.push(res_raw / tot);
+                v
+            };
+            (cols, max_w, w_ex, *n_u)
+        }
+        _ => {
+            let cols: Vec<Vec<f64>> = filt_supp.iter().map(|&l| b_cols[l].clone()).collect();
+            let max_w: Vec<f64> = filt_supp.iter().map(|&l| max_zero_col_theta[l]).collect();
+            let w_ex = if cols.is_empty() {
+                Vec::new()
+            } else if any_pruned {
+                fit_simplex_beta_binomial(obs, &cols, &max_w, rho, p_bg).0
+            } else {
+                let tot: f64 = filt_w_raw.iter().sum();
+                if tot > 0.0 {
+                    filt_w_raw.iter().map(|&x| x / tot).collect()
+                } else {
+                    filt_w_raw.clone()
+                }
+            };
+            (cols, max_w, w_ex, 0)
+        }
+    };
+
+    // Hoisted ONCE on the final post-pruned, renormalized winning model (`H5`)!
+    let solver_kkt_gap =
+        compute_simplex_kkt_gap(obs, &final_cols, &final_max_w, &w_exact, rho, p_bg);
+    let alt_competitors: Vec<&[f64]> = if final_cols.len() == 1 && filt_supp.len() == 1 {
+        let sel = filt_supp[0];
+        (0..n_lin)
+            .filter(|&c| c != sel && !excluded_zero_col[c])
+            .map(|c| b_cols[c].as_slice())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut known_cis = compute_abundance_cis(
+        obs,
+        &final_cols,
+        &final_max_w,
+        &w_exact,
+        filt_supp.len(),
+        &alt_competitors,
+        rho,
+        p_bg,
+    );
+
+    let k_known = filt_supp.len();
+    let known_thetas: Vec<f64> = w_exact[..k_known]
+        .iter()
+        .map(|&x| (x * 1e4).round() / 1e4)
+        .collect();
+    for (ci, &th) in known_cis.iter_mut().zip(known_thetas.iter()) {
+        ci[0] = ci[0].min(th);
+        ci[1] = ci[1].max(th);
     }
-    global_best
+    let residual_mass = if res_raw > 0.0 && w_exact.len() > k_known {
+        (w_exact[k_known] * 1e4).round() / 1e4
+    } else {
+        0.0
+    };
+
+    MdlSolution {
+        support: filt_supp,
+        known_thetas,
+        known_cis,
+        residual_mass,
+        n_residual_sites: if residual_mass == 0.0
+            && !matches!(global_best.kind, WinningModelKind::ClonalSublineage { .. })
+        {
+            0
+        } else {
+            n_residual_sites
+        },
+        total_bits: global_best.total_bits,
+        model_bits: global_best.model_bits,
+        data_bits: global_best.data_bits,
+        solver_kkt_gap,
+    }
 }
 
 struct ContigDemixOutcome {
@@ -1000,7 +1490,10 @@ fn eval_fixed_support_bits_for_margin(
     residual_hint: f64,
     allow_clonal_sublineage: bool,
 ) -> f64 {
-    let total_l = matrix.total_lineages_searched.max(matrix.lineages.len()).max(1);
+    let total_l = matrix
+        .total_lineages_searched
+        .max(matrix.lineages.len())
+        .max(1);
     let n_lin = matrix.lineages.len();
     let n_sites = obs.len();
     if n_sites == 0 || n_lin == 0 {
@@ -1011,7 +1504,6 @@ fn eval_fixed_support_bits_for_margin(
         .max(100);
     let g_eff = coding_space.max(2 * n_sites + 4);
     let p_bg = params.background_error.clamp(5e-4, 0.02);
-    let scale_bg = (1.0 - 2.0 * p_bg).max(0.90);
     let site_d_eff: Vec<f64> = obs
         .iter()
         .map(|s| {
@@ -1038,44 +1530,17 @@ fn eval_fixed_support_bits_for_margin(
 
     if allow_clonal_sublineage && k == 1 && residual_hint <= 1e-4 {
         let l = supp[0];
-        let mut n_def_cov = 0usize;
-        let mut n_def_ret = 0usize;
-        for (j, s) in obs.iter().enumerate() {
-            if b_cols[l][j] > 0.5 && s.depth >= 20 {
-                n_def_cov += 1;
-                if (s.alt_count as f64) / (s.depth as f64) >= 0.50 {
-                    n_def_ret += 1;
-                }
-            }
-        }
-        if n_def_cov >= 8 && n_def_ret * 10 >= n_def_cov * 9 {
-            let mut col = b_cols[l].clone();
-            let marginal_idx_bits = log2_binom(g_eff, 1).max(10.0);
-            let mut n_priv = 0usize;
-            let mut priv_freq_bits = 0.0f64;
-            for (j, s) in obs.iter().enumerate() {
-                if col[j] > 0.5 || s.depth < 20 {
-                    continue;
-                }
-                let af = (s.alt_count as f64) / (s.depth as f64);
-                if af < 0.70 {
-                    continue;
-                }
-                let cost0 = -beta_binomial_log2_pmf(s.alt_count, s.depth, p_bg, rho);
-                let f_bits = 0.5 * site_d_eff[j].log2();
-                let p1 = p_bg + scale_bg * af.clamp(0.70, 1.0);
-                let cost1 = marginal_idx_bits + f_bits - beta_binomial_log2_pmf(s.alt_count, s.depth, p1, rho);
-                if cost1 + 2.0 < cost0 {
-                    col[j] = af.clamp(0.70, 1.0);
-                    n_priv += 1;
-                    priv_freq_bits += f_bits;
-                }
-            }
-            if n_priv > 0 && n_priv <= 12 {
-                let (_, ll_sub) = fit_simplex_beta_binomial(obs, &[col], &[1.0], rho, p_bg);
-                let m_sub = log2_binom(total_l, 1) + rissanen_param_bits + log2_binom(g_eff, n_priv) + priv_freq_bits;
-                best_bits = best_bits.min(m_sub - ll_sub);
-            }
+        if let Some(cs) = evaluate_clonal_sublineage_candidate(
+            obs,
+            &b_cols[l],
+            total_l,
+            g_eff,
+            rissanen_param_bits,
+            rho,
+            p_bg,
+            params.max_clonal_private_snps,
+        ) {
+            best_bits = best_bits.min(cs.total_bits);
         }
     }
     best_bits
@@ -1085,6 +1550,7 @@ fn solve_contig_with_identifiability(
     matrix: &ContigBarcodeMatrix,
     raw_obs: &[SiteObs],
     rho: f64,
+    coverage_assumed_from_median: bool,
     params: &DemixParams,
 ) -> ContigDemixOutcome {
     use crate::pack::LineageEntry;
@@ -1106,7 +1572,10 @@ fn solve_contig_with_identifiability(
     let mut dropout_barcode_sites = 0usize;
     if !matrix.sites.is_empty() {
         for ms in &matrix.sites {
-            let (raw_dp, unm_dp) = raw_lookup.get(&(ms.pos, ms.alt_base)).copied().unwrap_or((0, 0));
+            let (raw_dp, unm_dp) = raw_lookup
+                .get(&(ms.pos, ms.alt_base))
+                .copied()
+                .unwrap_or((0, 0));
             if unm_dp < params.min_site_depth {
                 if raw_dp >= params.min_site_depth {
                     primer_masked_barcode_sites += 1;
@@ -1134,6 +1603,19 @@ fn solve_contig_with_identifiability(
         total_barcode_sites.max(1)
     };
     if covered_barcode_sites < min_req_sites || catalog_total == 0 {
+        let mut drop_lins: Vec<String> = matrix
+            .lineages
+            .iter()
+            .flat_map(|l| {
+                if l.member_profiles.is_empty() {
+                    vec![l.id.clone()]
+                } else {
+                    l.member_profiles.clone()
+                }
+            })
+            .collect();
+        drop_lins.sort();
+        drop_lins.dedup();
         return ContigDemixOutcome {
             filt_obs,
             rep_support: Vec::new(),
@@ -1150,13 +1632,10 @@ fn solve_contig_with_identifiability(
                 total_barcode_sites,
                 primer_masked_barcode_sites,
                 dropout_barcode_sites,
+                coverage_assumed_from_median,
                 catalog_lineages_total: catalog_total,
                 distinct_covered_classes: 0,
-                dropout_unidentifiable_lineages: matrix
-                    .lineages
-                    .iter()
-                    .flat_map(|l| l.member_profiles.clone())
-                    .collect(),
+                dropout_unidentifiable_lineages: drop_lins,
                 support_gram_condition_number: None,
                 solver_kkt_gap: 0.0,
                 solver_converged: false,
@@ -1166,25 +1645,27 @@ fn solve_contig_with_identifiability(
     }
 
     // Step 1 (Pre-Solve Quotient): Partition catalog lineages by exact signature over `filt_obs`,
-    // separating dropout-erased lineages (`n_defining_alleles > 0` with `usable_defs == 0`) from true `B`.
+    // tracking `n_dropped_entries` (`LineageEntry` count) distinctly from expanded `member_profiles`.
     let mut dropout_unidentifiable: Vec<String> = Vec::new();
+    let mut n_dropped_entries = 0usize;
     let mut sig_to_cidx: HashMap<(bool, Vec<u8>), usize> = HashMap::new();
     let mut class_lins: Vec<Vec<usize>> = Vec::new();
     let mut class_sigs: Vec<Vec<u8>> = Vec::new();
     let mut l_to_cidx: Vec<Option<usize>> = vec![None; catalog_total];
 
-    for l in 0..catalog_total {
+    for (l, lin_entry) in matrix.lineages.iter().enumerate() {
         let sig: Vec<u8> = filt_obs
             .iter()
             .map(|s| u8::from(s.lineage_indices.contains(&l)))
             .collect();
         let usable_defs = sig.iter().filter(|&&b| b == 1).count();
-        let total_defs = matrix.lineages[l].n_defining_alleles;
+        let total_defs = lin_entry.n_defining_alleles;
         if total_defs > 0 && usable_defs == 0 {
-            if matrix.lineages[l].member_profiles.is_empty() {
-                dropout_unidentifiable.push(matrix.lineages[l].id.clone());
+            n_dropped_entries += 1;
+            if lin_entry.member_profiles.is_empty() {
+                dropout_unidentifiable.push(lin_entry.id.clone());
             } else {
-                dropout_unidentifiable.extend(matrix.lineages[l].member_profiles.iter().cloned());
+                dropout_unidentifiable.extend(lin_entry.member_profiles.iter().cloned());
             }
             continue;
         }
@@ -1222,6 +1703,7 @@ fn solve_contig_with_identifiability(
                 total_barcode_sites,
                 primer_masked_barcode_sites,
                 dropout_barcode_sites,
+                coverage_assumed_from_median,
                 catalog_lineages_total: catalog_total,
                 distinct_covered_classes: 0,
                 dropout_unidentifiable_lineages: dropout_unidentifiable,
@@ -1273,7 +1755,10 @@ fn solve_contig_with_identifiability(
         };
         let is_degenerate = members.len() > 1;
         let first_cw = matrix.lineages[rep_l].eggman_crosswalk.clone();
-        let eggman_cw = if lins.iter().all(|&l| matrix.lineages[l].eggman_crosswalk == first_cw) {
+        let eggman_cw = if lins
+            .iter()
+            .all(|&l| matrix.lineages[l].eggman_crosswalk == first_cw)
+        {
             first_cw
         } else {
             None
@@ -1399,19 +1884,23 @@ fn solve_contig_with_identifiability(
         for (a, &ca) in nonzero_supp.iter().enumerate() {
             for (b, &cb) in nonzero_supp.iter().enumerate() {
                 let mut acc = 0.0f64;
-                for j in 0..q_filt_obs.len() {
-                    if class_sigs[ca][j] == 1 && class_sigs[cb][j] == 1 {
-                        acc += site_d_eff[j];
+                for ((&sa, &sb), &deff) in class_sigs[ca]
+                    .iter()
+                    .zip(class_sigs[cb].iter())
+                    .zip(site_d_eff.iter())
+                {
+                    if sa == 1 && sb == 1 {
+                        acc += deff;
                     }
                 }
                 g_mat[a][b] = acc;
             }
         }
         let mut r_mat = vec![vec![0.0f64; r]; r];
-        for a in 0..r {
-            for b in 0..r {
+        for (a, r_row) in r_mat.iter_mut().enumerate() {
+            for (b, cell) in r_row.iter_mut().enumerate() {
                 let denom = (g_mat[a][a] * g_mat[b][b]).sqrt().max(1e-18);
-                r_mat[a][b] = g_mat[a][b] / denom;
+                *cell = g_mat[a][b] / denom;
             }
         }
         let eigs = symmetric_eigenvalues_jacobi(r_mat);
@@ -1420,7 +1909,6 @@ fn solve_contig_with_identifiability(
         Some(((l_max / l_min) * 1e4).round() / 1e4)
     };
 
-    // Determine whether zero-defining-allele column is excluded on this sample so we don't flag an excluded `B` as a near-tie
     let non_zero_cls: Vec<usize> = (0..n_cls)
         .filter(|&c| class_meta[c].total_defs > 0)
         .collect();
@@ -1431,7 +1919,10 @@ fn solve_contig_with_identifiability(
             if s.depth < 20 {
                 continue;
             }
-            let carriers = non_zero_cls.iter().filter(|&&c| class_sigs[c][j] == 1).count();
+            let carriers = non_zero_cls
+                .iter()
+                .filter(|&&c| class_sigs[c][j] == 1)
+                .count();
             if carriers == non_zero_cls.len() {
                 trunk_refs.push((1.0 - (s.alt_count as f64) / (s.depth as f64)).clamp(0.0, 1.0));
             }
@@ -1455,19 +1946,24 @@ fn solve_contig_with_identifiability(
         }
         let mut near_ties: Vec<NearTieCompetitor> = Vec::new();
         if sol.residual_mass <= 1e-4 {
-            for c_alt in 0..n_cls {
+            for (c_alt, alt_meta) in class_meta.iter().enumerate() {
                 if sol.support.contains(&c_alt) {
                     continue;
                 }
-                if class_meta[c_alt].total_defs == 0 && zero_cls_excluded {
+                if alt_meta.total_defs == 0 && zero_cls_excluded {
                     continue;
                 }
                 let mut dist_pos = Vec::new();
                 let mut eff_dp = 0.0f64;
-                for j in 0..q_filt_obs.len() {
-                    if class_sigs[c_sel][j] != class_sigs[c_alt][j] {
-                        dist_pos.push(q_filt_obs[j].pos);
-                        eff_dp += site_d_eff[j];
+                for (((&s_sel, &s_alt), obs_j), &deff_j) in class_sigs[c_sel]
+                    .iter()
+                    .zip(class_sigs[c_alt].iter())
+                    .zip(q_filt_obs.iter())
+                    .zip(site_d_eff.iter())
+                {
+                    if s_sel != s_alt {
+                        dist_pos.push(obs_j.pos);
+                        eff_dp += deff_j;
                     }
                 }
                 dist_pos.sort_unstable();
@@ -1487,8 +1983,8 @@ fn solve_contig_with_identifiability(
                 let delta_bits = (alt_bits - sol.total_bits).max(0.0);
                 if d_ham <= 2 || delta_bits < 10.0 {
                     near_ties.push(NearTieCompetitor {
-                        equivalence_class_id: class_meta[c_alt].eq_id.clone(),
-                        member_lineages: class_meta[c_alt].member_lineages.clone(),
+                        equivalence_class_id: alt_meta.eq_id.clone(),
+                        member_lineages: alt_meta.member_lineages.clone(),
                         covered_hamming_distance: d_ham,
                         distinguishing_positions: dist_pos,
                         effective_distinguishing_depth: (eff_dp * 100.0).round() / 100.0,
@@ -1527,7 +2023,7 @@ fn solve_contig_with_identifiability(
             .unwrap_or(std::cmp::Ordering::Equal)
     });
 
-    let active_catalog = catalog_total.saturating_sub(dropout_unidentifiable.len());
+    let active_catalog = catalog_total.saturating_sub(n_dropped_entries);
     let id_status = if any_selected_degenerate || n_cls < active_catalog {
         "DEGENERATE_EQUIVALENCE_CLASSES"
     } else if any_near_tie {
@@ -1554,6 +2050,7 @@ fn solve_contig_with_identifiability(
             total_barcode_sites,
             primer_masked_barcode_sites,
             dropout_barcode_sites,
+            coverage_assumed_from_median,
             catalog_lineages_total: catalog_total,
             distinct_covered_classes: n_cls,
             dropout_unidentifiable_lineages: dropout_unidentifiable,
@@ -1566,14 +2063,14 @@ fn solve_contig_with_identifiability(
 }
 
 /// Rank candidate parental lineages for `cis/trans` phasing by F1/Jaccard barcode concordance on
-/// 5' and 3' halves of the contig so true mosaic donors (e.g. `BA.1` + `BA.2`, `B.1.1.7` + `B.1.617.2`,
-/// `BJ.1` + `BM.1.1.1`) are selected without admitting unrelated high-mutation lineages (`JN.1`).
+/// 5' and 3' halves of the contig PLUS residual `af >= 0.25` non-primary allele matching (`H7a`),
+/// recovering internal `A -> B -> A` Spike-swap donors that do not dominate either genome half.
 fn top_two_allele_matching_lineages(matrix: &ContigBarcodeMatrix, obs: &[SiteObs]) -> Vec<usize> {
     let n_lin = matrix.lineages.len();
     if n_lin <= 1 {
         return (0..n_lin).collect();
     }
-    let mid_pos = (matrix.coding_start + matrix.coding_end) / 2;
+    let mid_pos = matrix.coding_start.midpoint(matrix.coding_end);
     let mut best_5p = (0usize, -1.0f64);
     let mut best_3p = (0usize, -1.0f64);
     let mut full_scores: Vec<(usize, f64)> = Vec::with_capacity(n_lin);
@@ -1617,12 +2114,57 @@ fn top_two_allele_matching_lineages(matrix: &ContigBarcodeMatrix, obs: &[SiteObs
     }
 
     full_scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-    let mut out = Vec::new();
-    for cand in [best_5p.0, best_3p.0, full_scores[0].0, full_scores[1].0] {
-        if !out.contains(&cand) && out.len() < 3 {
-            out.push(cand);
+    let best_primary = full_scores[0].0;
+
+    // Secondary donor ranking over residual `af >= 0.25` barcode sites NOT carried by `best_primary` (`H7a`)
+    let mut best_residual: Option<(usize, f64)> = None;
+    for l in 0..n_lin {
+        if l == best_primary {
+            continue;
+        }
+        let mut res_tp = 0.0f64;
+        let mut res_fn = 0.0f64;
+        let mut res_fp = 0.0f64;
+        for s in obs {
+            if s.depth < 10
+                || s.lineage_indices.is_empty()
+                || s.lineage_indices.binary_search(&best_primary).is_ok()
+            {
+                continue;
+            }
+            let af = (s.alt_count as f64) / (s.depth as f64);
+            let carries = s.lineage_indices.binary_search(&l).is_ok();
+            if af >= 0.25 {
+                if carries {
+                    res_tp += af;
+                } else {
+                    res_fn += af;
+                }
+            } else if carries {
+                res_fp += (1.0 - af) * 0.25;
+            }
+        }
+        if res_tp >= 0.5 {
+            let score = res_tp / (res_tp + res_fn + res_fp + 0.5);
+            if best_residual.is_none_or(|(_, prev)| score > prev) {
+                best_residual = Some((l, score));
+            }
         }
     }
+
+    let mut out = Vec::new();
+    let mut push_unique = |cand: usize| {
+        if !out.contains(&cand) && out.len() < 4 {
+            out.push(cand);
+        }
+    };
+    push_unique(best_primary);
+    if let Some((res_l, _)) = best_residual {
+        push_unique(res_l);
+    }
+    push_unique(best_5p.0);
+    push_unique(best_3p.0);
+    push_unique(full_scores[1].0);
     out
 }
 
@@ -1631,17 +2173,21 @@ fn evaluate_constellation_concordance(
     per_seg: &[SegmentMixtureResult],
     constellations: &[ConstellationMapEntry],
 ) -> SegmentConcordance {
+    let valid_segs: Vec<&SegmentMixtureResult> = per_seg
+        .iter()
+        .filter(|s| s.identifiability.status != "INSUFFICIENT_BARCODE_COVERAGE")
+        .collect();
     let mut dom_donors = BTreeMap::new();
     let mut dom_thetas = BTreeMap::new();
-    let evaluated_names: BTreeSet<&str> = per_seg.iter().map(|s| s.segment.as_str()).collect();
+    let evaluated_names: BTreeSet<&str> = valid_segs.iter().map(|s| s.segment.as_str()).collect();
     let segments_missing: Vec<String> = expected_segments
         .iter()
         .filter(|s| !evaluated_names.contains(s.as_str()))
         .cloned()
         .collect();
-    let mut all_single = !per_seg.is_empty() && segments_missing.is_empty();
+    let mut all_single = !valid_segs.is_empty() && segments_missing.is_empty();
 
-    for seg in per_seg {
+    for seg in &valid_segs {
         let active_n = seg.abundances.len() + usize::from(seg.residual_mass >= 0.10);
         if active_n != 1 || seg.verdict == CisTransVerdict::SampleMixture {
             all_single = false;
@@ -1655,11 +2201,10 @@ fn evaluate_constellation_concordance(
         }
     }
 
-    // Match dominant donor per segment against compendium constellations (only when all expected segments are present!)
-    // Uses `top.member_lineages` set membership so a conserved-segment equivalence class tie (e.g. `MP = EA1 | EA3`)
-    // reconciles cleanly with unique donor calls on `PB2/PB1/PA/HA`!
-    let seg_by_name: BTreeMap<&str, &SegmentMixtureResult> =
-        per_seg.iter().map(|s| (s.segment.as_str(), s)).collect();
+    let seg_by_name: BTreeMap<&str, &SegmentMixtureResult> = valid_segs
+        .iter()
+        .map(|&s| (s.segment.as_str(), s))
+        .collect();
     let mut matched_geno: Option<String> = None;
     if all_single && segments_missing.is_empty() && dom_donors.len() == expected_segments.len() {
         for ce in constellations {
@@ -1672,7 +2217,7 @@ fn evaluate_constellation_concordance(
                 };
                 sr.abundances
                     .first()
-                    .map_or(false, |top| top.member_lineages.iter().any(|m| m == exp_donor))
+                    .is_some_and(|top| top.member_lineages.iter().any(|m| m == exp_donor))
             });
             if ok {
                 matched_geno = Some(ce.genotype_label.clone());
@@ -1681,11 +2226,8 @@ fn evaluate_constellation_concordance(
         }
     }
 
-    // Intersect `top.member_lineages` across all evaluated segments: if non-empty, a single common donor
-    // is compatible with all segments (even if a conserved segment like `MP` had a tie `EA1 | EA3`!).
-    // If empty, at least two distinct donors are mathematically required across the genome!
     let mut common_donors: Option<BTreeSet<&str>> = None;
-    for seg in per_seg {
+    for seg in &valid_segs {
         if let Some(top) = seg.abundances.first() {
             let mset: BTreeSet<&str> = top.member_lineages.iter().map(|s| s.as_str()).collect();
             common_donors = Some(match common_donors {
@@ -1694,7 +2236,7 @@ fn evaluate_constellation_concordance(
             });
         }
     }
-    let has_single_common_donor = common_donors.as_ref().map_or(false, |s| !s.is_empty());
+    let has_single_common_donor = common_donors.as_ref().is_some_and(|s| !s.is_empty());
 
     let is_unlisted_reassortant = all_single
         && segments_missing.is_empty()
@@ -1719,7 +2261,7 @@ fn evaluate_constellation_concordance(
 
     SegmentConcordance {
         n_segments_expected: expected_segments.len(),
-        segments_evaluated: per_seg.len(),
+        segments_evaluated: valid_segs.len(),
         segments_missing,
         all_segments_single_dominant: all_single,
         dominant_donors_by_segment: dom_donors,
@@ -1731,11 +2273,10 @@ fn evaluate_constellation_concordance(
 }
 
 /// Detect direct `trans` mixture co-segregation across intermediate-AF barcode sites when a known
-/// lineage co-occurs with a novel/residual haplotype (e.g. `50% XDV + 50% JN.1`), where the novel
-/// haplotype is not one of the discrete columns in `cmat.lineages`.
+/// lineage co-occurs with a novel/residual haplotype, applying trans BH-FDR `q < 0.01`.
 fn count_residual_trans_pairs(
     obs: &[SiteObs],
-    pair_obs: Option<&BTreeMap<(u32, u32), HashMap<(char, char), u32>>>,
+    pair_obs: Option<&PairBaseObsMap>,
     min_pair_depth: u32,
 ) -> usize {
     let Some(pmap) = pair_obs else {
@@ -1751,16 +2292,17 @@ fn count_residual_trans_pairs(
             (0.18..=0.82).contains(&af)
         })
         .collect();
-    let mut n_trans = 0usize;
-    for i in 0..poly.len() {
-        for j in (i + 1)..poly.len() {
-            if poly[i].pos == poly[j].pos {
+    let mut n_spanned = 0usize;
+    let mut cand_pvals: Vec<f64> = Vec::new();
+    for (i, &pi) in poly.iter().enumerate() {
+        for &pj in &poly[(i + 1)..] {
+            if pi.pos == pj.pos {
                 continue;
             }
-            let (s1, s2) = if poly[i].pos < poly[j].pos {
-                (poly[i], poly[j])
+            let (s1, s2) = if pi.pos < pj.pos {
+                (pi, pj)
             } else {
-                (poly[j], poly[i])
+                (pj, pi)
             };
             let Some(m) = pmap.get(&(s1.pos, s2.pos)) else {
                 continue;
@@ -1773,42 +2315,57 @@ fn count_residual_trans_pairs(
             if tot < min_pair_depth {
                 continue;
             }
-            let non_deg = (n11 + n12) > 0 && (n21 + n22) > 0 && (n11 + n21) > 0 && (n12 + n22) > 0;
+            n_spanned += 1;
+            let non_deg =
+                (n11 + n12) > 0 && (n21 + n22) > 0 && (n11 + n21) > 0 && (n12 + n22) > 0;
             if !non_deg {
                 continue;
             }
             let (pf, lor) = crate::stats::fisher_exact_2x2(n11, n12, n21, n22);
-            let min_diag_ok = (n11 as f64) >= 0.02 * (tot as f64) && (n22 as f64) >= 0.02 * (tot as f64);
-            let min_off_ok = (n12 as f64) >= 0.02 * (tot as f64) && (n21 as f64) >= 0.02 * (tot as f64);
-            if pf < 0.01 && ((n11 >= 3 && n22 >= 3 && min_diag_ok && lor > 1.0) || (n12 >= 3 && n21 >= 3 && min_off_ok && lor < -1.0)) {
-                n_trans += 1;
+            let min_diag_ok =
+                (n11 as f64) >= 0.02 * (tot as f64) && (n22 as f64) >= 0.02 * (tot as f64);
+            let min_off_ok =
+                (n12 as f64) >= 0.02 * (tot as f64) && (n21 as f64) >= 0.02 * (tot as f64);
+            if pf < 0.01
+                && ((n11 >= 3 && n22 >= 3 && min_diag_ok && lor > 1.0)
+                    || (n12 >= 3 && n21 >= 3 && min_off_ok && lor < -1.0))
+            {
+                cand_pvals.push(pf);
             }
         }
     }
-    n_trans
+    cand_pvals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    bh_fdr_trans_accepted_count(&cand_pvals, n_spanned)
 }
 
 /// Run deconvolution from pre-collected per-contig `SiteObs` + optional fragment co-occurrence tables.
+#[allow(clippy::too_many_arguments)]
 pub fn demix_from_observations(
     run_id: &str,
     sidecar: &BarcodeSidecar,
     obs_by_contig: &BTreeMap<String, Vec<SiteObs>>,
-    pair_obs_by_contig: Option<&BTreeMap<String, BTreeMap<(u32, u32), HashMap<(char, char), u32>>>>,
+    pair_obs_by_contig: Option<&ContigPairBaseObsMap>,
     rho_hat: f64,
     primer_scheme_inferred: &str,
+    library_structure_inferred: &str,
     mask_policy: &str,
+    coverage_assumed_from_median: bool,
     params: &DemixParams,
 ) -> Result<SampleMixtureResult> {
     let rho = params.override_rho.unwrap_or_else(|| {
-        if primer_scheme_inferred != "none" && !primer_scheme_inferred.is_empty() {
+        if library_structure_inferred == "tiled_amplicon" {
             // Tiled-amplicon PCR libraries exhibit inter-amplicon pool amplification dispersion
-            // across polymorphic barcode loci (`IVAR_DEFECTS.md` §4.4) beyond invariant-site error.
+            // across polymorphic barcode loci (`IVAR_DEFECTS.md` §4.4); whole-segment (`segment_end_amplicon`)
+            // and shotgun libraries retain empirical `rho_hat` (`H6`).
             rho_hat.max(0.025)
         } else {
             rho_hat
         }
     });
     let prov = MixtureProvenance {
+        workflow_trs_id: None,
+        workflow_version: None,
+        invocation_id: None,
         tool_name: "bircon".to_string(),
         tool_version: env!("CARGO_PKG_VERSION").to_string(),
         profile_pack: sidecar.provenance.profile_pack.clone(),
@@ -1819,6 +2376,11 @@ pub fn demix_from_observations(
         barcode_matrix_sha256: sidecar.provenance.matrix_sha256.clone(),
         primer_scheme_inferred: primer_scheme_inferred.to_string(),
         mask_policy: mask_policy.to_string(),
+        min_mapq: if mask_policy == "table_input" {
+            None
+        } else {
+            Some(params.min_mapq)
+        },
     };
 
     if !sidecar.is_segmented {
@@ -1826,8 +2388,23 @@ pub fn demix_from_observations(
             bail!("Sidecar has zero contigs");
         };
         let empty_vec = Vec::new();
-        let raw_obs = obs_by_contig.get(&cmat.contig).unwrap_or(&empty_vec);
-        let out = solve_contig_with_identifiability(cmat, raw_obs, rho, params);
+        let raw_obs = obs_by_contig
+            .get(&cmat.contig)
+            .or_else(|| {
+                let canon = canonical_contig_alias_names(
+                    &cmat.contig,
+                    obs_by_contig.keys().map(|s| s.as_str()),
+                );
+                obs_by_contig.get(&canon)
+            })
+            .unwrap_or(&empty_vec);
+        let out = solve_contig_with_identifiability(
+            cmat,
+            raw_obs,
+            rho,
+            coverage_assumed_from_median,
+            params,
+        );
 
         let has_multi_or_novel = out
             .known_thetas
@@ -1836,31 +2413,38 @@ pub fn demix_from_observations(
             .count()
             >= 2
             || out.residual_mass >= 0.15;
+        let p_obs = pair_obs_by_contig.and_then(|m| {
+            m.get(&cmat.contig).or_else(|| {
+                let canon =
+                    canonical_contig_alias_names(&cmat.contig, m.keys().map(|s| s.as_str()));
+                m.get(&canon)
+            })
+        });
         let mut phasing_cands: Vec<usize> = out
             .rep_support
             .iter()
             .zip(out.known_thetas.iter())
             .filter_map(|(&l, &th)| (th >= 0.025).then_some(l))
             .collect();
-        if has_multi_or_novel {
+        if has_multi_or_novel || out.n_residual_sites > 0 || p_obs.is_some() {
             for l in top_two_allele_matching_lineages(cmat, &out.filt_obs) {
                 if !phasing_cands.contains(&l) {
                     phasing_cands.push(l);
                 }
             }
         }
-        let p_obs = pair_obs_by_contig.and_then(|m| m.get(&cmat.contig));
         let mut phasing = summarize_phasing(
             cmat,
             &phasing_cands,
             has_multi_or_novel,
             p_obs,
+            Some(&out.filt_obs),
             params.min_pair_depth,
             sidecar.forbid_intra_segment_recomb,
         );
         if out.insufficient_coverage {
             phasing.verdict = CisTransVerdict::Indeterminate;
-            phasing.breakpoint_ci = None;
+            phasing.breakpoints.clear();
         }
         // Check direct trans segregation across polymorphic sites when known + novel haplotypes co-occur
         if !out.insufficient_coverage
@@ -1868,22 +2452,23 @@ pub fn demix_from_observations(
             && !out.rep_support.is_empty()
             && phasing.verdict != CisTransVerdict::SampleMixture
         {
-            let extra_trans = count_residual_trans_pairs(&out.filt_obs, p_obs, params.min_pair_depth);
+            let extra_trans =
+                count_residual_trans_pairs(&out.filt_obs, p_obs, params.min_pair_depth);
             if extra_trans > 0 {
                 phasing.n_trans_mixture_pairs += extra_trans;
                 phasing.n_informative_pairs += extra_trans;
                 phasing.verdict = CisTransVerdict::SampleMixture;
-                phasing.breakpoint_ci = None;
+                phasing.breakpoints.clear();
             }
         }
-        // Explicit consensus mixture-gate enforcement (`DESIGN.md:102`):
-        if params.consensus_mixture_gate_blocked && phasing.verdict == CisTransVerdict::IsolateMosaic {
+        // Unified consensus mixture-gate enforcement across SC2 and segmented flu (`DESIGN.md:102`):
+        if params.consensus_mixture_gate_blocked {
             phasing.verdict = CisTransVerdict::SampleMixture;
-            phasing.breakpoint_ci = None;
+            phasing.breakpoints.clear();
         }
 
         Ok(SampleMixtureResult {
-            schema_version: "bircon-sample-mixture/1".to_string(),
+            schema_version: "bircon-sample-mixture/2".to_string(),
             run_id: run_id.to_string(),
             is_segmented: false,
             rho_overdispersion: (rho * 1e6).round() / 1e6,
@@ -1894,7 +2479,7 @@ pub fn demix_from_observations(
             verdict: phasing.verdict,
             consensus_mixture_gate_blocked: params.consensus_mixture_gate_blocked,
             n_informative_pairs: phasing.n_informative_pairs,
-            breakpoint_ci: phasing.breakpoint_ci.clone(),
+            breakpoints: phasing.breakpoints.clone(),
             identifiability: out.identifiability,
             per_segment: None,
             segment_concordance: None,
@@ -1913,19 +2498,34 @@ pub fn demix_from_observations(
         let mut total_inf_pairs = 0usize;
 
         for cmat in &sidecar.contigs {
-            let Some(raw_obs) = obs_by_contig.get(&cmat.contig) else {
+            let Some(raw_obs) = obs_by_contig.get(&cmat.contig).or_else(|| {
+                let canon = canonical_contig_alias_names(
+                    &cmat.contig,
+                    obs_by_contig.keys().map(|s| s.as_str()),
+                );
+                obs_by_contig.get(&canon)
+            }) else {
                 continue;
             };
             let any_cov = raw_obs.iter().any(|s| s.depth >= params.min_site_depth);
             if !any_cov {
                 continue;
             }
-            n_eval_segs += 1;
 
-            let out = solve_contig_with_identifiability(cmat, raw_obs, rho, params);
-            tot_bits += out.total_bits;
-            res_sum += out.residual_mass;
-            res_sites_sum += out.n_residual_sites;
+            let out = solve_contig_with_identifiability(
+                cmat,
+                raw_obs,
+                rho,
+                coverage_assumed_from_median,
+                params,
+            );
+            let p_obs = pair_obs_by_contig.and_then(|m| {
+                m.get(&cmat.contig).or_else(|| {
+                    let canon =
+                        canonical_contig_alias_names(&cmat.contig, m.keys().map(|s| s.as_str()));
+                    m.get(&canon)
+                })
+            });
 
             let has_multi_or_novel = out
                 .known_thetas
@@ -1940,31 +2540,39 @@ pub fn demix_from_observations(
                 .zip(out.known_thetas.iter())
                 .filter_map(|(&l, &th)| (th >= 0.025).then_some(l))
                 .collect();
-            if has_multi_or_novel {
+            if !out.insufficient_coverage
+                && (has_multi_or_novel || out.n_residual_sites > 0 || p_obs.is_some())
+            {
                 for l in top_two_allele_matching_lineages(cmat, &out.filt_obs) {
                     if !phasing_cands.contains(&l) {
                         phasing_cands.push(l);
                     }
                 }
             }
-            let p_obs = pair_obs_by_contig.and_then(|m| m.get(&cmat.contig));
             let mut phasing = summarize_phasing(
                 cmat,
                 &phasing_cands,
                 has_multi_or_novel,
                 p_obs,
+                Some(&out.filt_obs),
                 params.min_pair_depth,
                 sidecar.forbid_intra_segment_recomb,
             );
             if out.insufficient_coverage {
                 phasing.verdict = CisTransVerdict::Indeterminate;
-                phasing.breakpoint_ci = None;
-            }
-            total_inf_pairs += phasing.n_informative_pairs;
-            if phasing.verdict == CisTransVerdict::SampleMixture || out.rep_support.len() >= 2 {
-                any_mixture = true;
-            } else if phasing.verdict == CisTransVerdict::Indeterminate {
-                any_indet = true;
+                phasing.breakpoints.clear();
+            } else {
+                n_eval_segs += 1;
+                tot_bits += out.total_bits;
+                res_sum += out.residual_mass;
+                res_sites_sum += out.n_residual_sites;
+                total_inf_pairs += phasing.n_informative_pairs;
+                if phasing.verdict == CisTransVerdict::SampleMixture || out.rep_support.len() >= 2
+                {
+                    any_mixture = true;
+                } else if phasing.verdict == CisTransVerdict::Indeterminate {
+                    any_indet = true;
+                }
             }
 
             seg_results.push(SegmentMixtureResult {
@@ -1980,34 +2588,56 @@ pub fn demix_from_observations(
                 n_residual_transmitted_sites: out.n_residual_sites,
                 verdict: phasing.verdict,
                 n_informative_pairs: phasing.n_informative_pairs,
-                breakpoint_ci: phasing.breakpoint_ci,
+                breakpoints: phasing.breakpoints,
                 identifiability: out.identifiability,
             });
         }
 
-        let expected_segs: Vec<String> = sidecar.contigs.iter().map(|c| c.contig.clone()).collect();
-        let concordance = evaluate_constellation_concordance(&expected_segs, &seg_results, &sidecar.constellations);
+        let expected_segs: Vec<String> =
+            sidecar.contigs.iter().map(|c| c.contig.clone()).collect();
+        let concordance = evaluate_constellation_concordance(
+            &expected_segs,
+            &seg_results,
+            &sidecar.constellations,
+        );
         let mean_res = if n_eval_segs > 0 {
             ((res_sum / (n_eval_segs as f64)) * 1e4).round() / 1e4
         } else {
             0.0
         };
 
-        let sum_usable_defs: usize = seg_results
+        let valid_seg_results: Vec<&SegmentMixtureResult> = seg_results
+            .iter()
+            .filter(|sr| sr.identifiability.status != "INSUFFICIENT_BARCODE_COVERAGE")
+            .collect();
+
+        let sum_usable_defs: usize = valid_seg_results
             .iter()
             .filter_map(|sr| sr.abundances.first().map(|a| a.usable_defining_sites))
             .sum();
-        let sum_total_defs: usize = seg_results
+        let sum_total_defs: usize = valid_seg_results
             .iter()
             .filter_map(|sr| sr.abundances.first().map(|a| a.total_defining_sites))
             .sum();
 
-        // Top-level summary abundances for segmented flu: if matched a compendium constellation, report it;
-        // otherwise report segment-averaged donor weights.
+        // Top-level summary abundances for segmented flu: propagate real segment CIs across all `n_eval_segs`!
         let mut agg_abundances = Vec::new();
-        if !any_mixture && concordance.matched_compendium_genotype.is_some() {
+        if n_eval_segs > 0 && !any_mixture && concordance.matched_compendium_genotype.is_some() {
             let g = concordance.matched_compendium_genotype.clone().unwrap();
-            let mean_theta = (1.0 - mean_res).clamp(0.0, 1.0);
+            let denom = n_eval_segs as f64;
+            let mut sum_th = 0.0f64;
+            let mut sum_lo = 0.0f64;
+            let mut sum_hi = 0.0f64;
+            for sr in &valid_seg_results {
+                if let Some(ab) = sr.abundances.first() {
+                    sum_th += ab.theta;
+                    sum_lo += ab.ci[0];
+                    sum_hi += ab.ci[1];
+                }
+            }
+            let mean_theta = ((sum_th / denom).clamp(0.0, 1.0) * 1e4).round() / 1e4;
+            let lo = (((sum_lo / denom).clamp(0.0, 1.0) * 1e4).round() / 1e4).min(mean_theta);
+            let hi = (((sum_hi / denom).clamp(0.0, 1.0) * 1e4).round() / 1e4).max(mean_theta);
             let members = vec![g.clone()];
             agg_abundances.push(AbundanceEstimate {
                 lineage: g.clone(),
@@ -2015,28 +2645,34 @@ pub fn demix_from_observations(
                 member_lineages: members,
                 is_degenerate_class: false,
                 eggman_crosswalk: Some(g),
-                theta: (mean_theta * 1e4).round() / 1e4,
-                ci: [(mean_theta - 0.02).max(0.0), (mean_theta + 0.02).min(1.0)],
+                theta: mean_theta,
+                ci: [lo, hi],
                 usable_defining_sites: sum_usable_defs,
                 total_defining_sites: sum_total_defs,
                 collapsed_because: Vec::new(),
                 near_tie_competitors: Vec::new(),
             });
-        } else {
-            let mut donor_sum: BTreeMap<String, (f64, Vec<String>, usize, usize)> = BTreeMap::new();
-            for sr in &seg_results {
+        } else if n_eval_segs > 0 {
+            type DonorAccum = (f64, f64, f64, Vec<String>, usize, usize);
+            let mut donor_sum: BTreeMap<String, DonorAccum> = BTreeMap::new();
+            for sr in &valid_seg_results {
                 for ab in &sr.abundances {
-                    let entry = donor_sum
-                        .entry(ab.lineage.clone())
-                        .or_insert_with(|| (0.0, ab.member_lineages.clone(), 0, 0));
+                    let entry = donor_sum.entry(ab.lineage.clone()).or_insert_with(|| {
+                        (0.0, 0.0, 0.0, ab.member_lineages.clone(), 0, 0)
+                    });
                     entry.0 += ab.theta;
-                    entry.2 += ab.usable_defining_sites;
-                    entry.3 += ab.total_defining_sites;
+                    entry.1 += ab.ci[0];
+                    entry.2 += ab.ci[1];
+                    entry.4 += ab.usable_defining_sites;
+                    entry.5 += ab.total_defining_sites;
                 }
             }
-            for (lin, (s_w, members, u_def, t_def)) in donor_sum {
-                let w = ((s_w / (n_eval_segs.max(1) as f64)) * 1e4).round() / 1e4;
+            let denom = n_eval_segs as f64;
+            for (lin, (s_w, s_lo, s_hi, members, u_def, t_def)) in donor_sum {
+                let w = ((s_w / denom) * 1e4).round() / 1e4;
                 if w >= params.min_abundance {
+                    let lo = (((s_lo / denom).clamp(0.0, 1.0) * 1e4).round() / 1e4).min(w);
+                    let hi = (((s_hi / denom).clamp(0.0, 1.0) * 1e4).round() / 1e4).max(w);
                     agg_abundances.push(AbundanceEstimate {
                         lineage: lin,
                         equivalence_class_id: equivalence_class_id_for_members(&members),
@@ -2044,7 +2680,7 @@ pub fn demix_from_observations(
                         member_lineages: members,
                         eggman_crosswalk: None,
                         theta: w,
-                        ci: [(w - 0.05).max(0.0), (w + 0.05).min(1.0)],
+                        ci: [lo, hi],
                         usable_defining_sites: u_def,
                         total_defining_sites: t_def,
                         collapsed_because: Vec::new(),
@@ -2062,10 +2698,8 @@ pub fn demix_from_observations(
         let overall_verdict = if any_mixture || params.consensus_mixture_gate_blocked {
             CisTransVerdict::SampleMixture
         } else if !concordance.segments_missing.is_empty() {
-            // Missing segments cannot certify whole-genome clonality or reassortment (`AXOMEME` Defect #9)
             CisTransVerdict::Indeterminate
         } else if concordance.is_unlisted_reassortant {
-            // Inter-segment reassortment across segments!
             CisTransVerdict::IsolateMosaic
         } else if any_indet {
             CisTransVerdict::Indeterminate
@@ -2073,34 +2707,51 @@ pub fn demix_from_observations(
             CisTransVerdict::Clonal
         };
 
-        // Genome-wide rollup of per-segment identifiability
         let total_expected_sites: usize = sidecar.contigs.iter().map(|c| c.sites.len()).sum();
-        let cov_sites_sum: usize = seg_results.iter().map(|s| s.identifiability.covered_barcode_sites).sum();
-        let masked_sites_sum: usize = seg_results.iter().map(|s| s.identifiability.primer_masked_barcode_sites).sum();
-        let dropout_sites_sum = total_expected_sites.saturating_sub(cov_sites_sum + masked_sites_sum);
-        let max_cat = sidecar.contigs.iter().map(|c| c.lineages.len()).max().unwrap_or(0);
-        let min_distinct = seg_results
+        let cov_sites_sum: usize = seg_results
             .iter()
-            .map(|s| s.identifiability.distinct_covered_classes)
-            .min()
+            .map(|s| s.identifiability.covered_barcode_sites)
+            .sum();
+        let masked_sites_sum: usize = seg_results
+            .iter()
+            .map(|s| s.identifiability.primer_masked_barcode_sites)
+            .sum();
+        let dropout_sites_sum =
+            total_expected_sites.saturating_sub(cov_sites_sum + masked_sites_sum);
+        let max_cat = sidecar
+            .contigs
+            .iter()
+            .map(|c| c.lineages.len())
+            .max()
             .unwrap_or(0);
+        let min_distinct = if !concordance.segments_missing.is_empty() {
+            0
+        } else {
+            valid_seg_results
+                .iter()
+                .map(|s| s.identifiability.distinct_covered_classes)
+                .min()
+                .unwrap_or(0)
+        };
         let mut drop_lins: Vec<String> = seg_results
             .iter()
             .flat_map(|s| s.identifiability.dropout_unidentifiable_lineages.clone())
             .collect();
         drop_lins.sort();
         drop_lins.dedup();
-        let max_cond = seg_results
+        let max_cond = valid_seg_results
             .iter()
             .filter_map(|s| s.identifiability.support_gram_condition_number)
             .fold(None, |acc: Option<f64>, x| Some(acc.map_or(x, |a| a.max(x))));
-        let max_kkt = seg_results
+        let max_kkt = valid_seg_results
             .iter()
             .map(|s| s.identifiability.solver_kkt_gap)
             .fold(0.0f64, f64::max);
-        let all_conv = !seg_results.is_empty()
+        let all_conv = !valid_seg_results.is_empty()
             && concordance.segments_missing.is_empty()
-            && seg_results.iter().all(|s| s.identifiability.solver_converged);
+            && valid_seg_results
+                .iter()
+                .all(|s| s.identifiability.solver_converged);
         let rollup_status = if !concordance.segments_missing.is_empty()
             || seg_results
                 .iter()
@@ -2122,7 +2773,7 @@ pub fn demix_from_observations(
         };
 
         Ok(SampleMixtureResult {
-            schema_version: "bircon-sample-mixture/1".to_string(),
+            schema_version: "bircon-sample-mixture/2".to_string(),
             run_id: run_id.to_string(),
             is_segmented: true,
             rho_overdispersion: (rho * 1e6).round() / 1e6,
@@ -2133,13 +2784,14 @@ pub fn demix_from_observations(
             verdict: overall_verdict,
             consensus_mixture_gate_blocked: params.consensus_mixture_gate_blocked,
             n_informative_pairs: total_inf_pairs,
-            breakpoint_ci: None,
+            breakpoints: Vec::new(),
             identifiability: ContigIdentifiability {
                 status: rollup_status.to_string(),
                 covered_barcode_sites: cov_sites_sum,
                 total_barcode_sites: total_expected_sites,
                 primer_masked_barcode_sites: masked_sites_sum,
                 dropout_barcode_sites: dropout_sites_sum,
+                coverage_assumed_from_median,
                 catalog_lineages_total: max_cat,
                 distinct_covered_classes: min_distinct,
                 dropout_unidentifiable_lineages: drop_lins,
@@ -2155,9 +2807,9 @@ pub fn demix_from_observations(
     }
 }
 
-/// Full BAM-mode `demix` pipeline: soft-masks primers, collects paired-molecule base counts at all
-/// coding sites (barcode + non-barcode OOD SNVs + invariant sites for `rho_hat`), and collects
-/// fragment-level `2x2` co-occurrence counts across all barcode diagnostic pairs!
+/// Full BAM-mode `demix` pipeline: soft-masks primers, collects paired-molecule base + deletion counts
+/// at all coding sites (barcode + invariant sites for `rho_hat`), and collects fragment-level `2x2`
+/// co-occurrence counts across all barcode diagnostic pairs.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn demix_from_bam(
     run_id: &str,
@@ -2167,8 +2819,9 @@ pub fn demix_from_bam(
     primer_report: Option<&crate::primers::PrimerReport>,
     params: &DemixParams,
 ) -> Result<SampleMixtureResult> {
-    use crate::bam::{ stream_bam_primary_reads, BamRead };
+    use crate::bam::{ stream_bam_primary_reads, BamRead, IndelKind };
     use crate::call::{ merge_read_pair_observations, MergedFragment };
+    use crate::pack::canonical_contig_alias;
     use crate::primers::CompiledSoftMask;
 
     let contig_names: Vec<String> = pack.ref_seqs.keys().cloned().collect();
@@ -2185,47 +2838,81 @@ pub fn demix_from_bam(
         .iter()
         .map(|k| vec![[0u32; 4]; pack.ref_seqs[k].len()])
         .collect();
+    let mut del_cov_u: Vec<Vec<u32>> = contig_names
+        .iter()
+        .map(|k| vec![0u32; pack.ref_seqs[k].len()])
+        .collect();
     let mut raw_dp_u: Vec<Vec<u32>> = contig_names
         .iter()
         .map(|k| vec![0u32; pack.ref_seqs[k].len()])
         .collect();
+    let mut raw_del_cov: Vec<Vec<u32>> = contig_names
+        .iter()
+        .map(|k| vec![0u32; pack.ref_seqs[k].len()])
+        .collect();
 
-    // Index diagnostic positions per contig for single-pass fragment pair co-occurrence accumulation
+    // Index diagnostic positions per contig (canonicalizing `cmat.contig` and bounds-checking `s.pos`)
     let mut diag_pos_mask: Vec<Vec<bool>> = contig_names
         .iter()
         .map(|k| vec![false; pack.ref_seqs[k].len() + 1])
         .collect();
     for cmat in &sidecar.contigs {
-        if let Some(&cidx) = name_to_cidx.get(cmat.contig.as_str()) {
+        let pack_cname = canonical_contig_alias(&cmat.contig, &pack.ref_seqs);
+        if let Some(&cidx) = name_to_cidx.get(pack_cname.as_str()) {
+            let clen = counts_u[cidx].len();
             for s in &cmat.sites {
-                if (s.pos as usize) < diag_pos_mask[cidx].len() {
+                if s.pos >= 1 && (s.pos as usize) <= clen {
                     diag_pos_mask[cidx][s.pos as usize] = true;
                 }
             }
         }
     }
 
-    let mut pair_obs_vec: Vec<BTreeMap<(u32, u32), HashMap<(char, char), u32>>> =
-        vec![BTreeMap::new(); n_c];
+    let mut pair_obs_vec: Vec<PairBaseObsMap> = vec![BTreeMap::new(); n_c];
     let mut mate_cache: HashMap<(usize, String), BamRead> = HashMap::new();
 
     let mut process_frag = |frag: MergedFragment| {
         let cidx = frag.contig_idx;
+        let clen = counts_u[cidx].len() as u32;
         for b in &frag.raw_q_bases {
-            raw_dp_u[cidx][(b.r_pos - 1) as usize] += 1;
+            if b.r_pos >= 1 && b.r_pos <= clen {
+                raw_dp_u[cidx][(b.r_pos - 1) as usize] += 1;
+            }
+        }
+        for ind in &frag.raw_indels {
+            if let IndelKind::Deletion(dlen) = ind.kind {
+                let s1 = ind.anchor_pos.saturating_add(1);
+                let e1 = ind.anchor_pos.saturating_add(dlen).min(clen);
+                if s1 >= 1 && s1 <= e1 {
+                    for p in s1..=e1 {
+                        raw_del_cov[cidx][(p - 1) as usize] += 1;
+                    }
+                }
+            }
         }
         let mut diag_hits: Vec<(u32, char)> = Vec::new();
         for b in &frag.unmasked_q_bases {
-            counts_u[cidx][(b.r_pos - 1) as usize][b.base as usize] += 1;
-            if diag_pos_mask[cidx][b.r_pos as usize] {
-                diag_hits.push((b.r_pos, b"ACGT"[b.base as usize] as char));
+            if b.r_pos >= 1 && b.r_pos <= clen {
+                counts_u[cidx][(b.r_pos - 1) as usize][b.base as usize] += 1;
+                if diag_pos_mask[cidx][b.r_pos as usize] {
+                    diag_hits.push((b.r_pos, b"ACGT"[b.base as usize] as char));
+                }
+            }
+        }
+        for ind in &frag.unmasked_indels {
+            if let IndelKind::Deletion(dlen) = ind.kind {
+                let s1 = ind.anchor_pos.saturating_add(1);
+                let e1 = ind.anchor_pos.saturating_add(dlen).min(clen);
+                if s1 >= 1 && s1 <= e1 {
+                    for p in s1..=e1 {
+                        del_cov_u[cidx][(p - 1) as usize] += 1;
+                    }
+                }
             }
         }
         if diag_hits.len() >= 2 {
-            for i in 0..diag_hits.len() {
-                for j in (i + 1)..diag_hits.len() {
-                    let (p1, c1) = diag_hits[i];
-                    let (p2, c2) = diag_hits[j];
+            for (i, &(p1, c1)) in diag_hits.iter().enumerate() {
+                for &(p2, c2) in &diag_hits[(i + 1)..] {
                     *pair_obs_vec[cidx]
                         .entry((p1, p2))
                         .or_default()
@@ -2237,25 +2924,36 @@ pub fn demix_from_bam(
     };
 
     let mut n_mapped_reads = 0u64;
-    stream_bam_primary_reads(bam_path, &contig_names, &pack.ref_seqs, |r: BamRead| {
-        n_mapped_reads += 1;
-        if r.can_pair_same_contig {
-            let key = (r.contig_idx, r.qname.clone());
-            if let Some(m1) = mate_cache.remove(&key) {
+    let stream_stats = stream_bam_primary_reads(
+        bam_path,
+        &contig_names,
+        &pack.ref_seqs,
+        params.min_mapq,
+        |r: BamRead| {
+            n_mapped_reads += 1;
+            if r.can_pair_same_contig {
+                let key = (r.contig_idx, r.qname.clone());
+                if let Some(m1) = mate_cache.remove(&key) {
+                    process_frag(merge_read_pair_observations(
+                        &m1,
+                        Some(&r),
+                        &mask,
+                        params.min_qual,
+                    ));
+                } else {
+                    mate_cache.insert(key, r);
+                }
+            } else {
                 process_frag(merge_read_pair_observations(
-                    &m1,
-                    Some(&r),
+                    &r,
+                    None,
                     &mask,
                     params.min_qual,
                 ));
-            } else {
-                mate_cache.insert(key, r);
             }
-        } else {
-            process_frag(merge_read_pair_observations(&r, None, &mask, params.min_qual));
-        }
-        Ok(())
-    })?;
+            Ok(())
+        },
+    )?;
     for (_k, orphan) in mate_cache {
         process_frag(merge_read_pair_observations(
             &orphan,
@@ -2265,34 +2963,46 @@ pub fn demix_from_bam(
         ));
     }
     if n_mapped_reads == 0 {
+        if stream_stats.primary_mapped_total > 0 {
+            bail!(
+                "Zero primary mapped reads passing min_mapq={} (filtered all {} primary mapped reads) in BAM {}; refusing to exit 0 on empty input",
+                params.min_mapq,
+                stream_stats.primary_mapped_total,
+                bam_path.display()
+            );
+        }
         bail!(
             "Zero primary mapped reads in BAM {}; refusing to exit 0 on empty input",
             bam_path.display()
         );
     }
 
-    // Build `SiteObs` (barcode sites + any non-barcode coding SNVs with AF >= 0.08 and DP >= 20!)
-    // AND collect invariant coding site `(non_ref, depth)` counts for Beta-Binomial `rho_hat`!
     let mut obs_by_contig: BTreeMap<String, Vec<SiteObs>> = BTreeMap::new();
-    let mut pair_obs_by_contig: BTreeMap<String, BTreeMap<(u32, u32), HashMap<(char, char), u32>>> =
-        BTreeMap::new();
+    let mut pair_obs_by_contig: ContigPairBaseObsMap = BTreeMap::new();
     let mut invariant_counts: Vec<(u32, u32)> = Vec::new();
 
     for cmat in &sidecar.contigs {
-        let Some(&cidx) = name_to_cidx.get(cmat.contig.as_str()) else {
+        let pack_cname = canonical_contig_alias(&cmat.contig, &pack.ref_seqs);
+        let Some(&cidx) = name_to_cidx.get(pack_cname.as_str()) else {
             continue;
         };
-        let rseq = &pack.ref_seqs[&cmat.contig];
+        let rseq = &pack.ref_seqs[&contig_names[cidx]];
+        let clen = rseq.len();
         let mut site_vec = Vec::new();
-        let mut covered_alleles: BTreeSet<(u32, char)> = BTreeSet::new();
         let mut barcode_positions: BTreeSet<u32> = BTreeSet::new();
 
         for s in &cmat.sites {
+            if s.pos == 0 || (s.pos as usize) > clen {
+                continue;
+            }
             barcode_positions.insert(s.pos);
-            covered_alleles.insert((s.pos, s.alt_base));
-            let c = counts_u[cidx][(s.pos - 1) as usize];
-            let dp: u32 = c.iter().sum();
-            let raw_dp = raw_dp_u[cidx][(s.pos - 1) as usize].max(dp);
+            let idx = (s.pos - 1) as usize;
+            let c = counts_u[cidx][idx];
+            let acgt_dp: u32 = c.iter().sum();
+            let dp: u32 = acgt_dp.saturating_add(del_cov_u[cidx][idx]);
+            let raw_dp = raw_dp_u[cidx][idx]
+                .saturating_add(raw_del_cov[cidx][idx])
+                .max(dp);
             let alt_idx = match s.alt_base {
                 'A' => 0,
                 'C' => 1,
@@ -2311,35 +3021,38 @@ pub fn demix_from_bam(
             });
         }
 
-        // Scan coding region for invariant positions -> Beta-Binomial overdispersion `rho_hat`.
-        // Note: Known-vs-residual MDL lineage deconvolution operates strictly over the barcode matrix
-        // (`cmat.sites`, Design B), so neutral private tip SNPs on descendant clinical isolates never
-        // penalize their true parental lineage!
         let c_start = cmat.coding_start.max(1);
-        let c_end = cmat.coding_end.min(rseq.len() as u32);
-        for pos in c_start..=c_end {
-            if barcode_positions.contains(&pos) {
-                continue;
-            }
-            let c = counts_u[cidx][(pos - 1) as usize];
-            let dp: u32 = c.iter().sum();
-            if dp < 20 {
-                continue;
-            }
-            let rb = rseq[(pos - 1) as usize];
-            let ref_idx = match rb {
-                b'A' => 0usize,
-                b'C' => 1,
-                b'G' => 2,
-                b'T' => 3,
-                _ => continue,
-            };
-            let non_ref = dp.saturating_sub(c[ref_idx]);
-            if (non_ref as f64) / (dp as f64) < 0.05 {
-                invariant_counts.push((non_ref, dp));
+        let c_end = cmat.coding_end.min(clen as u32);
+        if c_start <= c_end {
+            for pos in c_start..=c_end {
+                if barcode_positions.contains(&pos) {
+                    continue;
+                }
+                let idx = (pos - 1) as usize;
+                let c = counts_u[cidx][idx];
+                let acgt_dp: u32 = c.iter().sum();
+                if acgt_dp < 20 {
+                    continue;
+                }
+                let del_u = del_cov_u[cidx][idx];
+                let tot_dp = acgt_dp.saturating_add(del_u);
+                if (del_u as f64) / (tot_dp as f64) >= 0.05 {
+                    continue;
+                }
+                let rb = rseq[idx];
+                let ref_idx = match rb {
+                    b'A' => 0usize,
+                    b'C' => 1,
+                    b'G' => 2,
+                    b'T' => 3,
+                    _ => continue,
+                };
+                let non_ref = acgt_dp.saturating_sub(c[ref_idx]);
+                if (non_ref as f64) / (acgt_dp as f64) < 0.05 {
+                    invariant_counts.push((non_ref, acgt_dp));
+                }
             }
         }
-        let _ = covered_alleles;
 
         site_vec.sort_by(|a, b| a.pos.cmp(&b.pos).then_with(|| a.alt_base.cmp(&b.alt_base)));
         obs_by_contig.insert(cmat.contig.clone(), site_vec);
@@ -2352,35 +3065,73 @@ pub fn demix_from_bam(
     let p_scheme = primer_report
         .map(|r| r.primer_scheme_inferred.as_str())
         .unwrap_or("none");
+    let lib_struct = primer_report
+        .map(|r| r.library_structure_inferred.as_str())
+        .unwrap_or("none");
     let m_pol = primer_report
         .map(|r| r.mask_policy.as_str())
         .unwrap_or("none");
 
-    demix_from_observations(
+    let mut res = demix_from_observations(
         run_id,
         sidecar,
         &obs_by_contig,
         Some(&pair_obs_by_contig),
         rho_hat,
         p_scheme,
+        lib_struct,
         m_pol,
+        false,
         &eff_params,
-    )
+    )?;
+    res.provenance.min_mapq = Some(params.min_mapq);
+    Ok(res)
 }
 
-/// Parse a `bircon call` JSON (`CallReport`) or TSV variant table into `obs_by_contig` + `(rho, scheme, mask_policy)`.
+fn coalesce_intervals(mut ivs: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    ivs.retain(|&(s, e)| s >= 1 && s <= e);
+    ivs.sort_unstable();
+    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(ivs.len());
+    for (s, e) in ivs {
+        if let Some(last) = merged
+            .last_mut()
+            .filter(|last| s <= last.1.saturating_add(1))
+        {
+            last.1 = last.1.max(e);
+            continue;
+        }
+        merged.push((s, e));
+    }
+    merged
+}
+
+fn pos_in_sorted_intervals(pos: u32, intervals: &[(u32, u32)]) -> bool {
+    let idx = intervals.partition_point(|&(s, _)| s <= pos);
+    idx > 0 && pos <= intervals[idx - 1].1
+}
+
+/// Parse a `bircon call` JSON (`CallReport` v1/v2) or TSV variant table into `VariantTableObservations`.
 pub fn observations_from_variant_table_str(
     content: &str,
     sidecar: &BarcodeSidecar,
     fallback_depth: u32,
-) -> Result<(BTreeMap<String, Vec<SiteObs>>, f64, String, String)> {
+) -> Result<VariantTableObservations> {
     let trimmed = content.trim();
-    // Map `(contig, pos, alt_char) -> (alt_count, depth, ref_char)` + per-contig depth samples
+    let known_names: Vec<&str> = sidecar.contigs.iter().map(|c| c.contig.as_str()).collect();
+    let canon_name = |raw: &str| -> String {
+        canonical_contig_alias_names(raw, known_names.iter().copied())
+    };
+
     let mut called_map: HashMap<(String, u32, char), (u32, u32, char)> = HashMap::new();
     let mut pos_depths: HashMap<(String, u32), u32> = HashMap::new();
-    let mut contig_depths: HashMap<String, Vec<u32>> = HashMap::new();
+    let mut contig_var_depths: HashMap<String, Vec<u32>> = HashMap::new();
+    let mut covered_med_depths: BTreeMap<String, u32> = BTreeMap::new();
+    let mut legacy_med_depths: BTreeMap<String, u32> = BTreeMap::new();
+    let mut canon_covered_intervals: Option<BTreeMap<String, Vec<(u32, u32)>>> = None;
+
     let mut rho_est = 0.005f64;
     let mut scheme = "table_input".to_string();
+    let mut lib_struct = "table_input".to_string();
     let mut m_pol = "table_input".to_string();
 
     if trimmed.starts_with('{') {
@@ -2388,6 +3139,8 @@ pub fn observations_from_variant_table_str(
         struct LiteVar {
             contig: String,
             pos: u32,
+            #[serde(default)]
+            positions: Vec<u32>,
             variant_type: String,
             ref_allele: String,
             alt_allele: String,
@@ -2399,11 +3152,17 @@ pub fn observations_from_variant_table_str(
             #[serde(default)]
             primer_scheme_inferred: Option<String>,
             #[serde(default)]
+            library_structure_inferred: Option<String>,
+            #[serde(default)]
             mask_policy: Option<String>,
             #[serde(default)]
             invariant_rho_estimate: Option<f64>,
             #[serde(default)]
             contig_median_depths: BTreeMap<String, u32>,
+            #[serde(default)]
+            contig_covered_median_depths: BTreeMap<String, u32>,
+            #[serde(default)]
+            covered_intervals: Option<BTreeMap<String, Vec<(u32, u32)>>>,
             variants: Vec<LiteVar>,
         }
         let rep: LiteCallReport = serde_json::from_str(trimmed)?;
@@ -2413,33 +3172,79 @@ pub fn observations_from_variant_table_str(
         if let Some(s) = rep.primer_scheme_inferred {
             scheme = s;
         }
+        if let Some(ls) = rep.library_structure_inferred {
+            lib_struct = ls;
+        }
         if let Some(m) = rep.mask_policy {
             m_pol = m;
         }
         for (k, d) in rep.contig_median_depths {
-            contig_depths.entry(k).or_default().push(d);
+            let ck = canon_name(&k);
+            legacy_med_depths
+                .entry(ck)
+                .and_modify(|prev| *prev = (*prev).max(d))
+                .or_insert(d);
+        }
+        for (k, d) in rep.contig_covered_median_depths {
+            let ck = canon_name(&k);
+            covered_med_depths
+                .entry(ck)
+                .and_modify(|prev| *prev = (*prev).max(d))
+                .or_insert(d);
+        }
+        if let Some(raw_ivs) = rep.covered_intervals {
+            let mut iv_map: BTreeMap<String, Vec<(u32, u32)>> = BTreeMap::new();
+            for (k, ivs) in raw_ivs {
+                iv_map.entry(canon_name(&k)).or_default().extend(ivs);
+            }
+            for ivs in iv_map.values_mut() {
+                let taken = std::mem::take(ivs);
+                *ivs = coalesce_intervals(taken);
+            }
+            canon_covered_intervals = Some(iv_map);
         }
         for v in rep.variants {
-            if v.variant_type == "SNV" || v.variant_type == "MNM" {
+            if matches!(
+                v.variant_type.as_str(),
+                "SNV" | "MNM" | "SPLIT_CODON_MNM"
+            ) {
                 let r_bytes = v.ref_allele.as_bytes();
                 let a_bytes = v.alt_allele.as_bytes();
-                if r_bytes.len() == a_bytes.len() {
-                    for off in 0..r_bytes.len() {
-                        let p = v.pos + (off as u32);
-                        let rc = (r_bytes[off] as char).to_ascii_uppercase();
-                        let ac = (a_bytes[off] as char).to_ascii_uppercase();
-                        if rc != ac && matches!(ac, 'A' | 'C' | 'G' | 'T') {
-                            called_map.insert((v.contig.clone(), p, ac), (v.alt_depth, v.depth, rc));
-                            pos_depths.insert((v.contig.clone(), p), v.depth);
-                            contig_depths.entry(v.contig.clone()).or_default().push(v.depth);
-                        }
+                if r_bytes.len() != a_bytes.len() {
+                    continue;
+                }
+                if v.variant_type == "SPLIT_CODON_MNM" && v.positions.len() != r_bytes.len() {
+                    continue;
+                }
+                let ck = canon_name(&v.contig);
+                contig_var_depths.entry(ck.clone()).or_default().push(v.depth);
+                for (off, (&rb_byte, &ab_byte)) in r_bytes.iter().zip(a_bytes.iter()).enumerate() {
+                    let p = if v.positions.len() == r_bytes.len() {
+                        v.positions[off]
+                    } else {
+                        v.pos + (off as u32)
+                    };
+                    let rc = (rb_byte as char).to_ascii_uppercase();
+                    let ac = (ab_byte as char).to_ascii_uppercase();
+                    pos_depths
+                        .entry((ck.clone(), p))
+                        .and_modify(|d| *d = (*d).max(v.depth))
+                        .or_insert(v.depth);
+                    if rc != ac && matches!(ac, 'A' | 'C' | 'G' | 'T') {
+                        let e = called_map
+                            .entry((ck.clone(), p, ac))
+                            .or_insert((0, v.depth, rc));
+                        e.1 = e.1.max(v.depth);
+                        e.0 = e.0.saturating_add(v.alt_depth).min(e.1);
                     }
                 }
             }
         }
     } else {
-        // Parse `bircon call` TSV or generic `REGION\tPOS\tREF\tALT\t...` TSV
-        let mut lines = trimmed.lines().filter(|l| !l.trim().is_empty() && !l.starts_with('#'));
+        // Parse `bircon call` TSV (`bircon-call/2` or `bircon-call/1`) or generic `REGION\tPOS\tREF\tALT\t...` TSV
+        let mut lines = trimmed
+            .lines()
+            .filter(|l| !l.trim().is_empty() && !l.starts_with('#'));
         let Some(hdr_line) = lines.next() else {
             bail!("Empty variant TSV");
         };
@@ -2447,26 +3252,74 @@ pub fn observations_from_variant_table_str(
             .split('\t')
             .map(|s| s.trim().to_ascii_uppercase())
             .collect();
-        let idx_reg = hdr.iter().position(|h| h == "REGION" || h == "CONTIG" || h == "CHROM").unwrap_or(0);
-        let idx_pos = hdr.iter().position(|h| h == "POS" || h == "POSITION").unwrap_or(1);
+        let idx_reg = hdr
+            .iter()
+            .position(|h| h == "REGION" || h == "CONTIG" || h == "CHROM")
+            .unwrap_or(0);
+        let idx_pos = hdr
+            .iter()
+            .position(|h| h == "POS" || h == "POSITION")
+            .unwrap_or(1);
         let idx_ref = hdr.iter().position(|h| h == "REF").unwrap_or(2);
         let idx_alt = hdr.iter().position(|h| h == "ALT").unwrap_or(3);
-        let idx_ad = hdr.iter().position(|h| h == "ALT_DP" || h == "ALT_COUNT");
-        let idx_dp = hdr.iter().position(|h| h == "DP" || h == "TOTAL_DP" || h == "DEPTH");
+        let idx_positions = hdr.iter().position(|h| h == "POSITIONS");
+        let idx_vtype = hdr
+            .iter()
+            .position(|h| h == "VARIANT_TYPE" || h == "TYPE");
+        let idx_ad = hdr
+            .iter()
+            .position(|h| h == "ALT_DP" || h == "ALT_COUNT");
+        let idx_dp = hdr
+            .iter()
+            .position(|h| h == "DP" || h == "TOTAL_DP" || h == "DEPTH");
         let idx_af = hdr.iter().position(|h| h == "ALT_FREQ" || h == "AF");
+
+        let max_req_idx = idx_reg.max(idx_pos).max(idx_ref).max(idx_alt);
 
         for line in lines {
             let cols: Vec<&str> = line.split('\t').collect();
-            if cols.len() <= idx_alt.max(idx_pos) {
+            if cols.len() <= max_req_idx {
                 continue;
             }
-            let contig = cols[idx_reg].trim().to_string();
-            let Ok(pos) = cols[idx_pos].trim().parse::<u32>() else { continue };
+            let vtype_opt = idx_vtype
+                .and_then(|i| cols.get(i))
+                .map(|s| s.trim().to_ascii_uppercase());
+            if matches!(vtype_opt.as_deref(), Some("INS" | "DEL")) {
+                continue;
+            }
+            let contig = canon_name(cols[idx_reg].trim());
+            let Ok(pos) = cols[idx_pos].trim().parse::<u32>() else {
+                continue;
+            };
             let r_str = cols[idx_ref].trim();
             let a_str = cols[idx_alt].trim();
             if a_str.contains('+') || a_str.contains('-') || r_str.len() != a_str.len() {
                 continue;
             }
+
+            let parsed_positions: Option<Vec<u32>> = idx_positions
+                .and_then(|i| cols.get(i))
+                .and_then(|s| {
+                    let st = s.trim();
+                    if st.is_empty() {
+                        return None;
+                    }
+                    st.split([',', ';'])
+                        .filter(|tok| !tok.trim().is_empty())
+                        .map(|tok| tok.trim().parse::<u32>().ok())
+                        .collect()
+                });
+
+            let rb = r_str.as_bytes();
+            let ab = a_str.as_bytes();
+            if vtype_opt.as_deref() == Some("SPLIT_CODON_MNM")
+                && parsed_positions
+                    .as_ref()
+                    .is_none_or(|ps| ps.len() != rb.len())
+            {
+                continue;
+            }
+
             let dp = idx_dp
                 .and_then(|i| cols.get(i))
                 .and_then(|s| s.trim().parse::<u32>().ok())
@@ -2480,53 +3333,104 @@ pub fn observations_from_variant_table_str(
                     .get(iaf)
                     .and_then(|s| s.trim().parse::<f64>().ok())
                     .unwrap_or(0.0);
-                ((af * (dp as f64)).round() as u32).min(dp)
+                ((af.clamp(0.0, 1.0) * (dp as f64)).round() as u32).min(dp)
             } else {
                 0
             };
-            let rb = r_str.as_bytes();
-            let ab = a_str.as_bytes();
-            for off in 0..rb.len() {
-                let p = pos + (off as u32);
-                let rc = (rb[off] as char).to_ascii_uppercase();
-                let ac = (ab[off] as char).to_ascii_uppercase();
+
+            contig_var_depths
+                .entry(contig.clone())
+                .or_default()
+                .push(dp);
+            for (off, (&rb_byte, &ab_byte)) in rb.iter().zip(ab.iter()).enumerate() {
+                let p = if let Some(ref ps) = parsed_positions {
+                    if ps.len() == rb.len() {
+                        ps[off]
+                    } else {
+                        pos + (off as u32)
+                    }
+                } else {
+                    pos + (off as u32)
+                };
+                let rc = (rb_byte as char).to_ascii_uppercase();
+                let ac = (ab_byte as char).to_ascii_uppercase();
+                pos_depths
+                    .entry((contig.clone(), p))
+                    .and_modify(|d| *d = (*d).max(dp))
+                    .or_insert(dp);
                 if rc != ac && matches!(ac, 'A' | 'C' | 'G' | 'T') {
-                    called_map.insert((contig.clone(), p, ac), (ad, dp, rc));
-                    pos_depths.insert((contig.clone(), p), dp);
-                    contig_depths.entry(contig.clone()).or_default().push(dp);
+                    let e = called_map
+                        .entry((contig.clone(), p, ac))
+                        .or_insert((0, dp, rc));
+                    e.1 = e.1.max(dp);
+                    e.0 = e.0.saturating_add(ad).min(e.1);
                 }
             }
         }
     }
 
+    let coverage_assumed_from_median = canon_covered_intervals.is_none();
     let mut obs_by_contig: BTreeMap<String, Vec<SiteObs>> = BTreeMap::new();
+
     for cmat in &sidecar.contigs {
-        let mut med_dp = fallback_depth;
-        if let Some(v) = contig_depths.get_mut(&cmat.contig) {
-            if !v.is_empty() {
+        let var_med = contig_var_depths
+            .get_mut(&cmat.contig)
+            .filter(|v| !v.is_empty())
+            .map(|v| {
                 v.sort_unstable();
-                med_dp = v[v.len() / 2];
-            }
-        }
-        let mut site_vec = Vec::new();
-        let mut covered: BTreeSet<(u32, char)> = BTreeSet::new();
+                v[v.len() / 2]
+            });
+        let med_dp = covered_med_depths
+            .get(&cmat.contig)
+            .copied()
+            .filter(|&d| d > 0)
+            .or_else(|| {
+                legacy_med_depths
+                    .get(&cmat.contig)
+                    .copied()
+                    .filter(|&d| d > 0)
+            })
+            .or(var_med)
+            .unwrap_or_else(|| {
+                if covered_med_depths.get(&cmat.contig) == Some(&0)
+                    || legacy_med_depths.get(&cmat.contig) == Some(&0)
+                {
+                    0
+                } else {
+                    fallback_depth
+                }
+            });
+
+        let ivs_slice: &[(u32, u32)] = canon_covered_intervals
+            .as_ref()
+            .and_then(|m| m.get(&cmat.contig))
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
+
+        let mut site_vec = Vec::with_capacity(cmat.sites.len());
         for s in &cmat.sites {
-            covered.insert((s.pos, s.alt_base));
             if let Some(&(ad, dp, _)) = called_map.get(&(cmat.contig.clone(), s.pos, s.alt_base)) {
                 site_vec.push(SiteObs {
                     pos: s.pos,
                     ref_base: s.ref_base,
                     alt_base: s.alt_base,
-                    alt_count: ad,
+                    alt_count: ad.min(dp),
                     depth: dp,
                     raw_depth: dp,
                     lineage_indices: s.lineage_indices.clone(),
                 });
             } else {
-                let dp = pos_depths
-                    .get(&(cmat.contig.clone(), s.pos))
-                    .copied()
-                    .unwrap_or(med_dp);
+                let dp = if let Some(&obs_dp) = pos_depths.get(&(cmat.contig.clone(), s.pos)) {
+                    obs_dp
+                } else if canon_covered_intervals.is_some() {
+                    if pos_in_sorted_intervals(s.pos, ivs_slice) {
+                        med_dp
+                    } else {
+                        0
+                    }
+                } else {
+                    med_dp
+                };
                 site_vec.push(SiteObs {
                     pos: s.pos,
                     ref_base: s.ref_base,
@@ -2538,30 +3442,40 @@ pub fn observations_from_variant_table_str(
                 });
             }
         }
-        let _ = covered;
         site_vec.sort_by(|a, b| a.pos.cmp(&b.pos).then_with(|| a.alt_base.cmp(&b.alt_base)));
         obs_by_contig.insert(cmat.contig.clone(), site_vec);
     }
 
-    Ok((obs_by_contig, rho_est, scheme, m_pol))
+    Ok(VariantTableObservations {
+        obs_by_contig,
+        rho_estimate: rho_est,
+        primer_scheme_inferred: scheme,
+        library_structure_inferred: lib_struct,
+        mask_policy: m_pol,
+        coverage_assumed_from_median,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pack::{ DiagnosticAlleleRow, LineageEntry };
+    use crate::pack::{ DiagnosticAlleleRow, LineageEntry, SidecarProvenance };
 
     #[test]
     fn test_mdl_stops_before_cap_and_monotone_continuous_residual() {
-        // 1. Verify residual code length is strictly monotone increasing across ALL |U| = 0..=212!
         let mut prev = monotone_residual_code_bits(29409, 212, 0, 0.0, 5.0);
         for nu in 1..=212 {
             let cur = monotone_residual_code_bits(29409, 212, nu, (nu as f64) * 3.0, 5.0);
-            assert!(cur > prev, "Residual code bits not strictly monotone at |U|={}: {} <= {}", nu, cur, prev);
+            assert!(
+                cur > prev,
+                "Residual code bits not strictly monotone at |U|={}: {} <= {}",
+                nu,
+                cur,
+                prev
+            );
             prev = cur;
         }
 
-        // 2. Verify forward stepwise MDL stops at |S| = 2 (`<< max_support = 8`) on a 2-lineage truth!
         let lineages: Vec<LineageEntry> = (0..6)
             .map(|i| LineageEntry {
                 id: format!("L{}", i),
@@ -2582,7 +3496,6 @@ mod tests {
                     alt_base: 'G',
                     lineage_indices: vec![l],
                 });
-                // True 75% L0 + 25% L1 + 0.1% background error on L2..L5
                 let alt_c = if l == 0 {
                     375
                 } else if l == 1 {
@@ -2617,16 +3530,18 @@ mod tests {
             ..DemixParams::default()
         };
         let sol = solve_contig_mdl(&mat, &obs, 0.005, &params);
-        assert_eq!(sol.support.len(), 2, "MDL should stop at 2 lineages, got {:?}", sol.support);
+        assert_eq!(
+            sol.support.len(),
+            2,
+            "MDL should stop at 2 lineages, got {:?}",
+            sol.support
+        );
         assert_eq!(sol.residual_mass, 0.0);
+        assert!(sol.solver_kkt_gap < 1e-4);
     }
 
     #[test]
     fn test_covered_site_equivalence_classes_and_segmented_tie_reconciliation() {
-        use crate::pack::SidecarProvenance;
-
-        // 1. Pre-solve covered-site equivalence collapse + Phase 1 reason tagging + near-tie margin
-        //    + dropout-erased lineage exclusion (`L3 + L4`)
         let lineages = vec![
             LineageEntry {
                 id: "B.1.617.2".to_string(),
@@ -2653,13 +3568,16 @@ mod tests {
                 id: "DroppedClade".to_string(),
                 category: "Parental".to_string(),
                 eggman_crosswalk: None,
-                member_profiles: vec!["DroppedClade".to_string()],
+                member_profiles: vec![
+                    "DroppedClade.1".to_string(),
+                    "DroppedClade.2".to_string(),
+                    "DroppedClade.3".to_string(),
+                ],
                 n_defining_alleles: 2,
             },
         ];
         let mut sites = Vec::new();
         let mut raw_obs = Vec::new();
-        // 6 shared Delta sites covered at 400x
         for k in 0..6 {
             let pos = 1000 + k * 50;
             sites.push(DiagnosticAlleleRow {
@@ -2678,7 +3596,6 @@ mod tests {
                 lineage_indices: vec![0, 1, 2],
             });
         }
-        // 16466 distinguishes AY.4/AY.4.2 from B.1.617.2 -> lost to Phase 1 primer soft-masking (raw=48, unmasked=3 < 10)
         sites.push(DiagnosticAlleleRow {
             pos: 16466,
             ref_base: 'C',
@@ -2694,7 +3611,6 @@ mod tests {
             raw_depth: 48,
             lineage_indices: vec![1, 2],
         });
-        // 22227 distinguishes AY.4/AY.4.2 from B.1.617.2 -> lost to amplicon dropout (raw=0, unmasked=0)
         sites.push(DiagnosticAlleleRow {
             pos: 22227,
             ref_base: 'C',
@@ -2710,7 +3626,6 @@ mod tests {
             raw_depth: 0,
             lineage_indices: vec![1, 2],
         });
-        // 22299 distinguishes AY.4.2 -> covered at low depth (depth = 12, alt = 0 => d_H = 1 near-tie!)
         sites.push(DiagnosticAlleleRow {
             pos: 22299,
             ref_base: 'G',
@@ -2726,7 +3641,6 @@ mod tests {
             raw_depth: 12,
             lineage_indices: vec![2],
         });
-        // 25000 & 25050 define DroppedClade -> both dropped out (depth = 0)
         for pos in [25000u32, 25050u32] {
             sites.push(DiagnosticAlleleRow {
                 pos,
@@ -2756,28 +3670,41 @@ mod tests {
             sites,
         };
         let params = DemixParams::default();
-        let out = solve_contig_with_identifiability(&mat, &raw_obs, 0.005, &params);
+        let out = solve_contig_with_identifiability(&mat, &raw_obs, 0.005, false, &params);
         assert_eq!(out.identifiability.status, "DEGENERATE_EQUIVALENCE_CLASSES");
+        assert!(!out.identifiability.coverage_assumed_from_median);
         assert_eq!(out.identifiability.covered_barcode_sites, 7);
         assert_eq!(out.identifiability.primer_masked_barcode_sites, 1);
         assert_eq!(out.identifiability.dropout_barcode_sites, 3);
-        assert_eq!(out.identifiability.dropout_unidentifiable_lineages, vec!["DroppedClade".to_string()]);
+        assert_eq!(
+            out.identifiability.dropout_unidentifiable_lineages,
+            vec![
+                "DroppedClade.1".to_string(),
+                "DroppedClade.2".to_string(),
+                "DroppedClade.3".to_string()
+            ]
+        );
         assert_eq!(out.abundances.len(), 1);
         let top = &out.abundances[0];
         assert!(top.is_degenerate_class);
-        assert_eq!(top.member_lineages, vec!["AY.4".to_string(), "B.1.617.2".to_string()]);
+        assert_eq!(
+            top.member_lineages,
+            vec!["AY.4".to_string(), "B.1.617.2".to_string()]
+        );
         assert_eq!(top.collapsed_because.len(), 2);
         assert_eq!(top.collapsed_because[0].pos, 16466);
         assert_eq!(top.collapsed_because[0].reason, "primer_footprint_masked");
         assert_eq!(top.collapsed_because[1].pos, 22227);
         assert_eq!(top.collapsed_because[1].reason, "amplicon_dropout");
         assert!(!top.near_tie_competitors.is_empty());
-        assert_eq!(top.near_tie_competitors[0].member_lineages, vec!["AY.4.2".to_string()]);
+        assert_eq!(
+            top.near_tie_competitors[0].member_lineages,
+            vec!["AY.4.2".to_string()]
+        );
         assert_eq!(top.near_tie_competitors[0].covered_hamming_distance, 1);
         assert_eq!(top.near_tie_competitors[0].distinguishing_positions, vec![22299]);
 
-        // 2. Segmented flu conserved-segment tie reconciliation:
-        //    HA uniquely calls EA3, while MP has a coverage tie `EA1 | EA3` -> reconciles as CLONAL `B3.13`!
+        // Segmented flu conserved-segment tie reconciliation
         let make_seg = |name: &str, tie_mp: bool| -> ContigBarcodeMatrix {
             let mut seg_sites = Vec::new();
             for k in 0..5 {
@@ -2796,7 +3723,6 @@ mod tests {
                     lineage_indices: vec![0],
                 });
             } else {
-                // Distinguishing MP site at 450 dropped out in sample!
                 seg_sites.push(DiagnosticAlleleRow {
                     pos: 450,
                     ref_base: 'C',
@@ -2889,13 +3815,689 @@ mod tests {
                 })
                 .collect(),
         );
-        let flu_res = demix_from_observations("flu_tie", &sidecar, &obs_map, None, 0.005, "none", "none", &params).unwrap();
+        let flu_res = demix_from_observations(
+            "flu_tie",
+            &sidecar,
+            &obs_map,
+            None,
+            0.005,
+            "flu_h5n1_universal",
+            "segment_end_amplicon",
+            "bed_adopted_intact",
+            false,
+            &params,
+        )
+        .unwrap();
+        assert_eq!(flu_res.schema_version, "bircon-sample-mixture/2");
+        assert_eq!(flu_res.rho_overdispersion, 0.005); // NOT floored to 0.025 on segment_end_amplicon!
         assert_eq!(flu_res.verdict, CisTransVerdict::Clonal);
         let sc = flu_res.segment_concordance.unwrap();
         assert_eq!(sc.matched_compendium_genotype.as_deref(), Some("B3.13"));
         assert!(!sc.is_unlisted_reassortant);
         let mp_seg = &flu_res.per_segment.unwrap()[1];
         assert_eq!(mp_seg.identifiability.status, "DEGENERATE_EQUIVALENCE_CLASSES");
-        assert_eq!(mp_seg.abundances[0].member_lineages, vec!["EA1".to_string(), "EA3".to_string()]);
+        assert_eq!(
+            mp_seg.abundances[0].member_lineages,
+            vec!["EA1".to_string(), "EA3".to_string()]
+        );
+    }
+
+    #[test]
+    fn test_variant_table_mnm_accumulation_and_alias() {
+        // Build a 2-contig sidecar (`NC_045512.2` and `MP`) to test:
+        // 1. Clamped `+=` accumulation across intra-codon 85% SNV + 15% MNM (and >100% clamp safety)
+        // 2. `SPLIT_CODON_MNM` `POSITIONS` parsing (`[25, 26, 715]`) in both JSON and TSV
+        // 3. Multi-token `|`-delimited contig aliasing (`gi|...|MN908947.3|` -> `NC_045512.2`, `id|PP755596.1|cds` -> `MP`)
+        // 4. `covered_intervals` binary search (`depth = 0` outside intervals, `contig_covered_median_depths` inside)
+        // 5. Reordered / short TSV row column bounds check (`:2460` fix)
+        let sc2_mat = ContigBarcodeMatrix {
+            contig: "NC_045512.2".to_string(),
+            length: 29903,
+            coding_start: 266,
+            coding_end: 29674,
+            total_lineages_searched: 2,
+            invariant_coding_sites: 29000,
+            lineages: vec![LineageEntry {
+                id: "JN.1".to_string(),
+                category: "Parental".to_string(),
+                eggman_crosswalk: Some("JN.1".to_string()),
+                member_profiles: vec!["JN.1".to_string()],
+                n_defining_alleles: 3,
+            }],
+            sites: vec![
+                DiagnosticAlleleRow {
+                    pos: 1000,
+                    ref_base: 'A',
+                    alt_base: 'G',
+                    lineage_indices: vec![0],
+                },
+                DiagnosticAlleleRow {
+                    pos: 1500, // inside covered interval [1, 2000], uncalled -> depth = 320
+                    ref_base: 'C',
+                    alt_base: 'T',
+                    lineage_indices: vec![0],
+                },
+                DiagnosticAlleleRow {
+                    pos: 5000, // outside covered intervals [1, 2000] U [8000, 9000] -> depth = 0!
+                    ref_base: 'G',
+                    alt_base: 'A',
+                    lineage_indices: vec![0],
+                },
+            ],
+        };
+        let mp_mat = ContigBarcodeMatrix {
+            contig: "MP".to_string(),
+            length: 982,
+            coding_start: 1,
+            coding_end: 982,
+            total_lineages_searched: 2,
+            invariant_coding_sites: 900,
+            lineages: vec![LineageEntry {
+                id: "EA3".to_string(),
+                category: "Donor".to_string(),
+                eggman_crosswalk: None,
+                member_profiles: vec!["EA3".to_string()],
+                n_defining_alleles: 2,
+            }],
+            sites: vec![
+                DiagnosticAlleleRow {
+                    pos: 25,
+                    ref_base: 'A',
+                    alt_base: 'G',
+                    lineage_indices: vec![0],
+                },
+                DiagnosticAlleleRow {
+                    pos: 715, // 3rd base of M2 split codon 9 `[25, 26, 715]`!
+                    ref_base: 'C',
+                    alt_base: 'T',
+                    lineage_indices: vec![0],
+                },
+            ],
+        };
+        let sidecar = BarcodeSidecar {
+            schema_version: "bircon-barcodes/1".to_string(),
+            derivation_mode: "eggman_coarse".to_string(),
+            pathogen_name: "test".to_string(),
+            is_segmented: true,
+            forbid_intra_segment_recomb: true,
+            provenance: SidecarProvenance {
+                profile_pack: "test".to_string(),
+                pack_version: "0.2.0".to_string(),
+                snapshot_date: "2026-12-11".to_string(),
+                designation_release: None,
+                usher_tree_date: None,
+                input_sha256: BTreeMap::new(),
+                matrix_sha256: "01234567".to_string(),
+            },
+            contigs: vec![sc2_mat, mp_mat],
+            constellations: Vec::new(),
+        };
+
+        let json_v2 = r#"{
+            "schema_version": "bircon-call/2",
+            "primer_scheme_inferred": "artic_v4.1",
+            "library_structure_inferred": "tiled_amplicon",
+            "mask_policy": "bed_adopted_intact",
+            "invariant_rho_estimate": 0.008,
+            "contig_median_depths": { "gi|1798174254|ref|MN908947.3|": 0, "seg7|PP755596.1|MP": 250 },
+            "contig_covered_median_depths": { "gi|1798174254|ref|MN908947.3|": 320, "seg7|PP755596.1|MP": 250 },
+            "covered_intervals": {
+                "Wuhan-Hu-1": [[1, 2000], [8000, 9000]],
+                "PP755590.1": [[1, 982]]
+            },
+            "variants": [
+                {
+                    "contig": "gi|1798174254|ref|MN908947.3|",
+                    "pos": 1000,
+                    "positions": [1000],
+                    "variant_type": "SNV",
+                    "ref_allele": "A",
+                    "alt_allele": "G",
+                    "alt_depth": 85,
+                    "depth": 100
+                },
+                {
+                    "contig": "MN908947.3",
+                    "pos": 1000,
+                    "positions": [1000, 1001, 1002],
+                    "variant_type": "MNM",
+                    "ref_allele": "ACT",
+                    "alt_allele": "GTT",
+                    "alt_depth": 15,
+                    "depth": 100
+                },
+                {
+                    "contig": "seg7|PP755590.1|cds",
+                    "pos": 25,
+                    "positions": [25, 26, 715],
+                    "variant_type": "SPLIT_CODON_MNM",
+                    "ref_allele": "ATC",
+                    "alt_allele": "GTT",
+                    "alt_depth": 240,
+                    "depth": 250
+                }
+            ]
+        }"#;
+
+        let parsed_json = observations_from_variant_table_str(json_v2, &sidecar, 100).unwrap();
+        assert!(!parsed_json.coverage_assumed_from_median);
+        assert_eq!(parsed_json.library_structure_inferred, "tiled_amplicon");
+
+        let sc2_obs = &parsed_json.obs_by_contig["NC_045512.2"];
+        assert_eq!(sc2_obs[0].pos, 1000);
+        assert_eq!(sc2_obs[0].alt_count, 100); // 85% SNV + 15% MNM accumulated to 100!
+        assert_eq!(sc2_obs[0].depth, 100);
+        assert_eq!(sc2_obs[1].pos, 1500);
+        assert_eq!(sc2_obs[1].depth, 320); // Inside [1, 2000], uses contig_covered_median_depths = 320 (not 0!)
+        assert_eq!(sc2_obs[2].pos, 5000);
+        assert_eq!(sc2_obs[2].depth, 0); // Outside covered_intervals -> depth = 0!
+
+        let mp_obs = &parsed_json.obs_by_contig["MP"];
+        assert_eq!(mp_obs[0].pos, 25);
+        assert_eq!(mp_obs[0].alt_count, 240);
+        assert_eq!(mp_obs[1].pos, 715);
+        assert_eq!(mp_obs[1].alt_count, 240); // Mapped to 715 via positions[2], not 27!
+
+        // Test TSV with reordered columns (REF at col 5 > ALT at col 2), truncated row safety,
+        // clamped overflow (85 + 25 -> clamped to 100), and POSITIONS column for SPLIT_CODON_MNM!
+        let tsv_v2 = concat!(
+            "POS\tALT\tALT_DP\tDP\tPOSITIONS\tVARIANT_TYPE\tREGION\tREF\n",
+            "1000\tG\n", // Truncated row (len=2 <= max_req_idx=7) -> must skip cleanly without panicking!
+            "1000\tG\t85\t100\t1000\tSNV\tgi|1|MN908947.3\tA\n",
+            "1000\tGTT\t25\t100\t1000,1001,1002\tMNM\tWuhan-Hu-1\tACT\n",
+            "25\tGTT\t210\t220\t25,26,715\tSPLIT_CODON_MNM\tfoo|PP755590|bar\tATC\n"
+        );
+        let parsed_tsv = observations_from_variant_table_str(tsv_v2, &sidecar, 100).unwrap();
+        assert!(parsed_tsv.coverage_assumed_from_median);
+        let sc2_tsv = &parsed_tsv.obs_by_contig["NC_045512.2"];
+        assert_eq!(sc2_tsv[0].alt_count, 100); // 85 + 25 = 110 clamped to depth 100!
+        assert_eq!(sc2_tsv[0].depth, 100);
+        let mp_tsv = &parsed_tsv.obs_by_contig["MP"];
+        assert_eq!(mp_tsv[1].pos, 715);
+        assert_eq!(mp_tsv[1].alt_count, 210);
+    }
+
+    #[test]
+    fn test_kkt_gap_detects_suboptimal_vertex() {
+        // 1. Verify exact capped-simplex Euclidean projection satisfies KKT conditions
+        let mut y = vec![0.9, 0.7, -0.2, 0.4];
+        let caps = vec![0.35, 0.40, 1.0, 1.0];
+        project_capped_simplex(&mut y, &caps);
+        let sum_y: f64 = y.iter().sum();
+        assert!((sum_y - 1.0).abs() < 1e-12);
+        assert!((y[0] - 0.35).abs() < 1e-12);
+        assert!((y[1] - 0.40).abs() < 1e-12);
+        assert!(y[2].abs() < 1e-12);
+        assert!((y[3] - 0.25).abs() < 1e-12);
+
+        // 2. Pure Lineage 0 data: vertex [1.0, 0.0] is optimal (gap == 0), while suboptimal vertex [0.0, 1.0]
+        //    MUST report a large positive Frank-Wolfe KKT gap (old free_mass <= 1e-8 bug returned 0.0!).
+        let mut obs = Vec::new();
+        let mut col0 = Vec::new();
+        let mut col1 = Vec::new();
+        for k in 0..8 {
+            let is_l0 = k < 4;
+            obs.push(SiteObs {
+                pos: 1000 + (k as u32) * 50,
+                ref_base: 'A',
+                alt_base: 'G',
+                alt_count: if is_l0 { 400 } else { 0 },
+                depth: 400,
+                raw_depth: 400,
+                lineage_indices: vec![if is_l0 { 0 } else { 1 }],
+            });
+            col0.push(if is_l0 { 1.0 } else { 0.0 });
+            col1.push(if is_l0 { 0.0 } else { 1.0 });
+        }
+        let cols = vec![col0, col1];
+        let unit_caps = vec![1.0, 1.0];
+
+        let gap_opt_vertex =
+            compute_simplex_kkt_gap(&obs, &cols, &unit_caps, &[1.0, 0.0], 0.005, 0.0015);
+        assert_eq!(gap_opt_vertex, 0.0);
+
+        let gap_subopt_vertex =
+            compute_simplex_kkt_gap(&obs, &cols, &unit_caps, &[0.0, 1.0], 0.005, 0.0015);
+        assert!(
+            gap_subopt_vertex > 1.0,
+            "Suboptimal vertex must have large positive KKT gap, got {}",
+            gap_subopt_vertex
+        );
+
+        // Capped optimum: when cap0 = 0.30, w = [0.30, 0.70] is optimal on the capped simplex!
+        let capped = vec![0.30, 1.0];
+        let (w_cap_fit, _) = fit_simplex_beta_binomial(&obs, &cols, &capped, 0.005, 0.0015);
+        assert!((w_cap_fit[0] - 0.30).abs() < 1e-9);
+        let gap_cap_opt =
+            compute_simplex_kkt_gap(&obs, &cols, &capped, &w_cap_fit, 0.005, 0.0015);
+        assert!(
+            gap_cap_opt < 1e-6,
+            "Optimal capped vertex must have ~0 KKT gap, got {}",
+            gap_cap_opt
+        );
+    }
+
+    #[test]
+    fn test_ci_scales_with_depth_and_correlation() {
+        let make_mix_matrix_and_obs =
+            |depth: u32, n_shared: usize, n_unique_each: usize| -> (ContigBarcodeMatrix, Vec<SiteObs>) {
+                let mut sites = Vec::new();
+                let mut obs = Vec::new();
+                let mut pos = 1000u32;
+                for _ in 0..n_shared {
+                    sites.push(DiagnosticAlleleRow {
+                        pos,
+                        ref_base: 'A',
+                        alt_base: 'G',
+                        lineage_indices: vec![0, 1],
+                    });
+                    obs.push(SiteObs {
+                        pos,
+                        ref_base: 'A',
+                        alt_base: 'G',
+                        alt_count: depth,
+                        depth,
+                        raw_depth: depth,
+                        lineage_indices: vec![0, 1],
+                    });
+                    pos += 50;
+                }
+                for l in 0..2 {
+                    for _ in 0..n_unique_each {
+                        sites.push(DiagnosticAlleleRow {
+                            pos,
+                            ref_base: 'C',
+                            alt_base: 'T',
+                            lineage_indices: vec![l],
+                        });
+                        obs.push(SiteObs {
+                            pos,
+                            ref_base: 'C',
+                            alt_base: 'T',
+                            alt_count: if l == 0 {
+                                (depth * 60) / 100
+                            } else {
+                                (depth * 40) / 100
+                            },
+                            depth,
+                            raw_depth: depth,
+                            lineage_indices: vec![l],
+                        });
+                        pos += 50;
+                    }
+                }
+                let mat = ContigBarcodeMatrix {
+                    contig: "NC_045512.2".to_string(),
+                    length: 29903,
+                    coding_start: 266,
+                    coding_end: 29674,
+                    total_lineages_searched: 2,
+                    invariant_coding_sites: 29000,
+                    lineages: vec![
+                        LineageEntry {
+                            id: "L0".to_string(),
+                            category: "Parental".to_string(),
+                            eggman_crosswalk: None,
+                            member_profiles: vec!["L0".to_string()],
+                            n_defining_alleles: n_shared + n_unique_each,
+                        },
+                        LineageEntry {
+                            id: "L1".to_string(),
+                            category: "Parental".to_string(),
+                            eggman_crosswalk: None,
+                            member_profiles: vec!["L1".to_string()],
+                            n_defining_alleles: n_shared + n_unique_each,
+                        },
+                    ],
+                    sites,
+                };
+                (mat, obs)
+            };
+
+        let params = DemixParams::default();
+
+        // 1. Depth scaling (`m = 2`, orthogonal barcodes: 0 shared, 10 unique each)
+        let (mat_d50, obs_d50) = make_mix_matrix_and_obs(50, 0, 10);
+        let (mat_d2000, obs_d2000) = make_mix_matrix_and_obs(2000, 0, 10);
+        let sol_d50 = solve_contig_mdl(&mat_d50, &obs_d50, 0.001, &params);
+        let sol_d2000 = solve_contig_mdl(&mat_d2000, &obs_d2000, 0.001, &params);
+        let width_d50 = sol_d50.known_cis[0][1] - sol_d50.known_cis[0][0];
+        let width_d2000 = sol_d2000.known_cis[0][1] - sol_d2000.known_cis[0][0];
+        assert!(
+            width_d50 > width_d2000 * 3.0,
+            "Low-depth CI ({:.4}) must be much wider than high-depth CI ({:.4})",
+            width_d50,
+            width_d2000
+        );
+
+        // 2. Overdispersion (`rho`) scaling at fixed depth = 2000
+        let sol_high_rho = solve_contig_mdl(&mat_d2000, &obs_d2000, 0.05, &params);
+        let width_high_rho = sol_high_rho.known_cis[0][1] - sol_high_rho.known_cis[0][0];
+        assert!(
+            width_high_rho > width_d2000 * 3.0,
+            "High-overdispersion CI ({:.4}) must be wider than low-rho CI ({:.4})",
+            width_high_rho,
+            width_d2000
+        );
+
+        // 3. Barcode correlation scaling (`m = 2`, both have 10 defining sites per lineage at depth 500:
+        //    orthogonal = 0 shared + 10 unique vs correlated = 9 shared + 1 unique!)
+        let (mat_orth, obs_orth) = make_mix_matrix_and_obs(500, 0, 10);
+        let (mat_corr, obs_corr) = make_mix_matrix_and_obs(500, 9, 1);
+        let sol_orth = solve_contig_mdl(&mat_orth, &obs_orth, 0.002, &params);
+        let sol_corr = solve_contig_mdl(&mat_corr, &obs_corr, 0.002, &params);
+        let width_orth = sol_orth.known_cis[0][1] - sol_orth.known_cis[0][0];
+        let width_corr = sol_corr.known_cis[0][1] - sol_corr.known_cis[0][0];
+        assert!(
+            width_corr > width_orth * 2.0,
+            "Correlated 9/10-shared CI ({:.4}) must be wider than orthogonal CI ({:.4})",
+            width_corr,
+            width_orth
+        );
+
+        // 4. `m == 1` catalog-invariant single-competitor CI: duplicating competitor L1 in the catalog
+        //    must yield the EXACT same `[lo, 1.0]` CI!
+        let mut clonal_obs = obs_corr.clone();
+        for s in &mut clonal_obs {
+            s.alt_count = if s.lineage_indices.contains(&0) { 500 } else { 0 };
+        }
+        let sol_clonal_2 = solve_contig_mdl(&mat_corr, &clonal_obs, 0.002, &params);
+        assert_eq!(sol_clonal_2.support, vec![0]);
+
+        let mut dup_mat = mat_corr.clone();
+        let mut dup_obs = clonal_obs.clone();
+        for extra_idx in 2..8 {
+            dup_mat.lineages.push(LineageEntry {
+                id: format!("L1_dup{}", extra_idx),
+                category: "Parental".to_string(),
+                eggman_crosswalk: None,
+                member_profiles: vec![format!("L1_dup{}", extra_idx)],
+                n_defining_alleles: 10,
+            });
+            for s in &mut dup_obs {
+                if s.lineage_indices.contains(&1) {
+                    s.lineage_indices.push(extra_idx);
+                }
+            }
+        }
+        dup_mat.total_lineages_searched = 8;
+        let sol_clonal_dup = solve_contig_mdl(&dup_mat, &dup_obs, 0.002, &params);
+        assert_eq!(sol_clonal_2.known_cis[0], sol_clonal_dup.known_cis[0]);
+    }
+
+    #[test]
+    fn test_library_rho_gate_clonal_helper_and_insufficient_flu_segment() {
+        // 1. Excluded zero-allele lineage 0 + clonal sublineage `af >= 0.85` helper + fallback lineage check
+        let mut sites = Vec::new();
+        let mut obs = Vec::new();
+        // 8 universal trunk sites shared by L1, L2, and L3 (0% ref -> ancestral L0 `B` with 0 defining alleles is excluded!)
+        for k in 0..8 {
+            let pos = 1000 + (k as u32) * 50;
+            sites.push(DiagnosticAlleleRow {
+                pos,
+                ref_base: 'C',
+                alt_base: 'T',
+                lineage_indices: vec![1, 2, 3],
+            });
+            obs.push(SiteObs {
+                pos,
+                ref_base: 'C',
+                alt_base: 'T',
+                alt_count: 300,
+                depth: 300,
+                raw_depth: 300,
+                lineage_indices: vec![1, 2, 3],
+            });
+        }
+        // 2 extra unmodeled tip SNPs observed at 96.7% AF (`>= 0.85` -> absorbed as binary clonal private SNPs!)
+        for k in 0..2 {
+            let pos = 2000 + (k as u32) * 50;
+            sites.push(DiagnosticAlleleRow {
+                pos,
+                ref_base: 'A',
+                alt_base: 'G',
+                lineage_indices: vec![],
+            });
+            obs.push(SiteObs {
+                pos,
+                ref_base: 'A',
+                alt_base: 'G',
+                alt_count: 290,
+                depth: 300,
+                raw_depth: 300,
+                lineage_indices: vec![],
+            });
+        }
+        // Distinct defining sites on L2 and L3 (0/300 observed so L1 is the true parent)
+        for (l_idx, pos) in [(2usize, 3000u32), (3usize, 3100u32)] {
+            sites.push(DiagnosticAlleleRow {
+                pos,
+                ref_base: 'G',
+                alt_base: 'A',
+                lineage_indices: vec![l_idx],
+            });
+            obs.push(SiteObs {
+                pos,
+                ref_base: 'G',
+                alt_base: 'A',
+                alt_count: 0,
+                depth: 300,
+                raw_depth: 300,
+                lineage_indices: vec![l_idx],
+            });
+        }
+        let mat = ContigBarcodeMatrix {
+            contig: "NC_045512.2".to_string(),
+            length: 29903,
+            coding_start: 266,
+            coding_end: 29674,
+            total_lineages_searched: 4,
+            invariant_coding_sites: 29000,
+            lineages: vec![
+                LineageEntry {
+                    id: "B".to_string(),
+                    category: "Reference".to_string(),
+                    eggman_crosswalk: Some("B".to_string()),
+                    member_profiles: vec!["B".to_string()],
+                    n_defining_alleles: 0,
+                },
+                LineageEntry {
+                    id: "L1".to_string(),
+                    category: "Parental".to_string(),
+                    eggman_crosswalk: None,
+                    member_profiles: vec!["L1".to_string()],
+                    n_defining_alleles: 8,
+                },
+                LineageEntry {
+                    id: "L2".to_string(),
+                    category: "Parental".to_string(),
+                    eggman_crosswalk: None,
+                    member_profiles: vec!["L2".to_string()],
+                    n_defining_alleles: 9,
+                },
+                LineageEntry {
+                    id: "L3".to_string(),
+                    category: "Parental".to_string(),
+                    eggman_crosswalk: None,
+                    member_profiles: vec!["L3".to_string()],
+                    n_defining_alleles: 9,
+                },
+            ],
+            sites,
+        };
+        let sol_clonal = solve_contig_mdl(&mat, &obs, 0.005, &DemixParams::default());
+        assert_eq!(sol_clonal.support, vec![1]);
+        assert_eq!(sol_clonal.n_residual_sites, 2);
+        assert_eq!(sol_clonal.residual_mass, 0.0);
+
+        // Verify `:893` fallback picks first non-excluded lineage (`1`) rather than excluded `0` (`B`)
+        let fallback_params = DemixParams {
+            max_support: 0,
+            max_clonal_private_snps: 0,
+            novel_header_bits: 5000.0,
+            ..DemixParams::default()
+        };
+        let sol_fb = solve_contig_mdl(&mat, &obs, 0.005, &fallback_params);
+        assert_eq!(sol_fb.support, vec![1]);
+
+        // Verify `0.70 <= af < 0.85` (e.g. 78% mixture allele) is NOT absorbed as a clonal binary private SNP
+        let mut sub85_obs = obs.clone();
+        for s in &mut sub85_obs {
+            if s.pos == 2000 || s.pos == 2050 {
+                s.alt_count = 234; // 234 / 300 = 0.78 < 0.85
+            }
+        }
+        let base_l1: Vec<f64> = sub85_obs
+            .iter()
+            .map(|s| if s.lineage_indices.contains(&1) { 1.0 } else { 0.0 })
+            .collect();
+        assert!(
+            evaluate_clonal_sublineage_candidate(
+                &sub85_obs, &base_l1, 4, 29409, 6.0, 0.005, 0.0015, 12
+            )
+            .is_none()
+        );
+
+        // 2. Segmented flu with 1 segment having only 2 covered barcode sites (`INSUFFICIENT_BARCODE_COVERAGE`):
+        //    must be excluded from `n_eval_segs` mean abundance denominator and `segments_evaluated`,
+        //    while listed in `segments_missing`!
+        let make_flu_seg = |name: &str| ContigBarcodeMatrix {
+            contig: name.to_string(),
+            length: 1500,
+            coding_start: 1,
+            coding_end: 1500,
+            total_lineages_searched: 2,
+            invariant_coding_sites: 1400,
+            lineages: vec![
+                LineageEntry {
+                    id: "EA3".to_string(),
+                    category: "Donor".to_string(),
+                    eggman_crosswalk: None,
+                    member_profiles: vec!["EA3".to_string()],
+                    n_defining_alleles: 6,
+                },
+                LineageEntry {
+                    id: "Am1".to_string(),
+                    category: "Donor".to_string(),
+                    eggman_crosswalk: None,
+                    member_profiles: vec!["Am1".to_string()],
+                    n_defining_alleles: 6,
+                },
+            ],
+            sites: (0..6)
+                .map(|k| DiagnosticAlleleRow {
+                    pos: 100 + k * 50,
+                    ref_base: 'A',
+                    alt_base: 'G',
+                    lineage_indices: vec![0],
+                })
+                .collect(),
+        };
+        let flu_sidecar = BarcodeSidecar {
+            schema_version: "bircon-barcodes/1".to_string(),
+            derivation_mode: "eggman_coarse".to_string(),
+            pathogen_name: "influenza_a_8seg".to_string(),
+            is_segmented: true,
+            forbid_intra_segment_recomb: true,
+            provenance: SidecarProvenance {
+                profile_pack: "influenza_a_8seg".to_string(),
+                pack_version: "2026.11".to_string(),
+                snapshot_date: "2026-11-16".to_string(),
+                designation_release: None,
+                usher_tree_date: None,
+                input_sha256: BTreeMap::new(),
+                matrix_sha256: "beefcafe".to_string(),
+            },
+            contigs: vec![make_flu_seg("HA"), make_flu_seg("PB1")],
+            constellations: Vec::new(),
+        };
+        let mut flu_obs = BTreeMap::new();
+        flu_obs.insert(
+            "HA".to_string(),
+            flu_sidecar.contigs[0]
+                .sites
+                .iter()
+                .map(|s| SiteObs {
+                    pos: s.pos,
+                    ref_base: s.ref_base,
+                    alt_base: s.alt_base,
+                    alt_count: 200,
+                    depth: 200,
+                    raw_depth: 200,
+                    lineage_indices: vec![0],
+                })
+                .collect(),
+        );
+        // PB1 has only 2 covered sites (< 5 required) -> INSUFFICIENT_BARCODE_COVERAGE
+        flu_obs.insert(
+            "PB1".to_string(),
+            flu_sidecar.contigs[1]
+                .sites
+                .iter()
+                .enumerate()
+                .map(|(idx, s)| SiteObs {
+                    pos: s.pos,
+                    ref_base: s.ref_base,
+                    alt_base: s.alt_base,
+                    alt_count: if idx < 2 { 50 } else { 0 },
+                    depth: if idx < 2 { 50 } else { 0 },
+                    raw_depth: if idx < 2 { 50 } else { 0 },
+                    lineage_indices: vec![0],
+                })
+                .collect(),
+        );
+
+        let flu_partial = demix_from_observations(
+            "flu_partial",
+            &flu_sidecar,
+            &flu_obs,
+            None,
+            0.004,
+            "flu_h5n1_universal",
+            "segment_end_amplicon",
+            "bed_adopted_intact",
+            false,
+            &DemixParams::default(),
+        )
+        .unwrap();
+        assert_eq!(flu_partial.verdict, CisTransVerdict::Indeterminate);
+        assert_eq!(flu_partial.abundances[0].theta, 1.0); // Divided by n_eval_segs = 1, NOT diluted to 0.5 by PB1!
+        let conc = flu_partial.segment_concordance.unwrap();
+        assert_eq!(conc.segments_evaluated, 1);
+        assert_eq!(conc.segments_missing, vec!["PB1".to_string()]);
+        assert_eq!(conc.concordance_summary, "PARTIAL_SEGMENT_COVERAGE");
+
+        // 3. Unified `consensus_mixture_gate_blocked` across SC2 and Flu -> forces SampleMixture
+        let blocked_params = DemixParams {
+            consensus_mixture_gate_blocked: true,
+            ..DemixParams::default()
+        };
+        let sc2_sidecar = BarcodeSidecar {
+            schema_version: "bircon-barcodes/1".to_string(),
+            derivation_mode: "eggman_coarse".to_string(),
+            pathogen_name: "sars_cov2_wuhan".to_string(),
+            is_segmented: false,
+            forbid_intra_segment_recomb: false,
+            provenance: flu_sidecar.provenance.clone(),
+            contigs: vec![mat],
+            constellations: Vec::new(),
+        };
+        let sc2_blocked = demix_from_observations(
+            "sc2_blocked",
+            &sc2_sidecar,
+            &BTreeMap::from([("NC_045512.2".to_string(), obs)]),
+            None,
+            0.005,
+            "artic_v4.1",
+            "tiled_amplicon",
+            "bed_adopted_intact",
+            false,
+            &blocked_params,
+        )
+        .unwrap();
+        assert_eq!(sc2_blocked.rho_overdispersion, 0.025); // Floored to 0.025 on tiled_amplicon!
+        assert_eq!(sc2_blocked.verdict, CisTransVerdict::SampleMixture);
+        assert!(sc2_blocked.consensus_mixture_gate_blocked);
+        assert!(sc2_blocked.breakpoints.is_empty());
     }
 }
