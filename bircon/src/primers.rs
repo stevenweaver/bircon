@@ -1,6 +1,6 @@
 //! Phase 1 — `primers`: BED-optional 5' cliff detection, dropout & Tn5-tagmentation guards,
-//! dual 5'-intact vs 3'-pretrimmed BED library scheme matching, mate-overlap confirmation,
-//! and soft-mask interval + bitvector emission.
+//! embedded + external dual 5'-intact vs 3'-pretrimmed BED library scheme matching, mate-overlap
+//! confirmation, and soft-mask interval + bitvector emission.
 
 use anyhow::{ Context, Result };
 use serde::{ Deserialize, Serialize };
@@ -9,6 +9,10 @@ use std::fs;
 use std::path::Path;
 
 use crate::pack::canonical_contig_alias;
+
+fn default_min_mapq() -> u8 {
+    20
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -61,7 +65,7 @@ pub struct SchemeMatchScore {
     pub inferred_primer_state: String, // "intact_untrimmed" or "pretrimmed_at_3prime"
 }
 
-/// Active soft-mask interval used by `call` and `consensus` to exclude primer-derived read bases
+/// Soft-mask interval inspected by `call`, `consensus`, and `demix` to exclude primer-derived read bases
 /// without trimming reads (preserving fragment mate geometry for Phase 3).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SoftMaskInterval {
@@ -90,7 +94,11 @@ pub struct PrimerReport {
     pub library_structure_inferred: String, // "tiled_amplicon", "segment_end_amplicon", "shotgun_like", "low_coverage"
     pub primer_scheme_inferred: String,     // BED scheme name, "denovo", or "none"
     pub primer_state: String,               // "intact_untrimmed", "pretrimmed_at_3prime", "denovo", "none"
-    pub mask_policy: String,                // "bed_adopted_intact", "bed_adopted_pretrimmed", "denovo_cliffs", "none"
+    pub mask_policy: String, // "bed_adopted_intact", "bed_adopted_intact_no_overlap", "bed_adopted_pretrimmed", "segment_termini_unoverlapped_no_mask", "segment_termini_unoverlapped_plus_denovo_internal_cliffs", "denovo_cliffs", "none"
+    #[serde(default = "default_min_mapq")]
+    pub min_mapq: u8,
+    #[serde(default)]
+    pub pretrimmed_suspected: bool,
     pub z_threshold: f64,
     pub min_start_fraction: f64,
     pub footprint_len_k: u32,
@@ -114,6 +122,7 @@ pub struct PrimerDetectParams {
     pub min_start_fraction: f64, // calibrated default 0.10
     pub footprint_k: u32,        // default 28
     pub bed_match_min_frac: f64, // default 0.45
+    pub min_mapq: u8,            // default 20
 }
 
 impl Default for PrimerDetectParams {
@@ -125,6 +134,7 @@ impl Default for PrimerDetectParams {
             min_start_fraction: 0.10,
             footprint_k: 28,
             bed_match_min_frac: 0.45,
+            min_mapq: 20,
         }
     }
 }
@@ -140,21 +150,21 @@ pub fn compute_cliff_z(s: &[u32], window_nt: usize, eps: f64) -> Vec<(f64, f64)>
     }
     let half = window_nt / 2;
     let mut pref = vec![0u64; len + 1];
-    for i in 0..len {
-        pref[i + 1] = pref[i] + (s[i] as u64);
+    for (i, &val) in s.iter().enumerate() {
+        pref[i + 1] = pref[i] + (val as u64);
     }
     let mut out = Vec::with_capacity(len);
-    for i in 0..len {
+    for (i, &si) in s.iter().enumerate() {
         let a = i.saturating_sub(half);
         let b = (i + half).min(len - 1);
         let m = (b - a + 1).saturating_sub(1);
         let mu = if m > 0 {
-            let win_sum = (pref[b + 1] - pref[a]) - (s[i] as u64);
+            let win_sum = (pref[b + 1] - pref[a]) - (si as u64);
             (win_sum as f64) / (m as f64)
         } else {
             0.0
         };
-        let z = ((s[i] as f64) - mu) / (mu + eps).sqrt();
+        let z = ((si as f64) - mu) / (mu + eps).sqrt();
         out.push((mu, z));
     }
     out
@@ -205,6 +215,29 @@ pub fn parse_primer_bed(
     out
 }
 
+/// Built-in primer BED library compiled directly into the binary for zero-config CLI and WASM runs.
+pub fn default_bed_library(
+    known_contigs: &BTreeMap<String, Vec<u8>>,
+) -> BTreeMap<String, Vec<BedPrimerInterval>> {
+    const EMBEDDED_SCHEMES: &[(&str, &str)] = &[
+        ("artic_v3", include_str!("../schemes/artic_v3.bed")),
+        ("artic_v4.1", include_str!("../schemes/artic_v4.1.bed")),
+        ("artic_v5.3.2", include_str!("../schemes/artic_v5.3.2.bed")),
+        (
+            "flu_h5n1_universal",
+            include_str!("../schemes/flu_h5n1_universal.bed"),
+        ),
+    ];
+    let mut lib = BTreeMap::new();
+    for &(name, txt) in EMBEDDED_SCHEMES {
+        let intervals = parse_primer_bed(txt, known_contigs);
+        if !intervals.is_empty() {
+            lib.insert(name.to_string(), intervals);
+        }
+    }
+    lib
+}
+
 pub fn load_bed_library(
     bed_dir: &Path,
     known_contigs: &BTreeMap<String, Vec<u8>>,
@@ -251,9 +284,12 @@ pub fn load_bed_library(
     Ok(lib)
 }
 
+/// `(contig, s_fwd, s_rev, depth)` 0-indexed `[0..len)` table tuple for cliff & scheme detection.
+pub type ContigStartDepthArray = (String, Vec<u32>, Vec<u32>, Vec<u32>);
+
 /// Core table-level cliff & BED scheme inference engine (works on both native & WASM!).
 pub fn detect_cliffs_and_scheme_from_arrays(
-    contig_arrays: &[(String, Vec<u32>, Vec<u32>, Vec<u32>)], // (contig, s_fwd, s_rev, depth) 0-indexed [0..len)
+    contig_arrays: &[ContigStartDepthArray],
     bed_library: &BTreeMap<String, Vec<BedPrimerInterval>>,
     params: &PrimerDetectParams,
 ) -> PrimerReport {
@@ -264,6 +300,9 @@ pub fn detect_cliffs_and_scheme_from_arrays(
 
     for (cname, s_fwd, s_rev, depth) in contig_arrays {
         let len = depth.len();
+        if len == 0 || s_fwd.len() != len || s_rev.len() != len {
+            continue;
+        }
         tot_len += len;
         tot_cov5 += depth.iter().filter(|&&d| d >= 5).count();
         depth_by_contig.insert(cname.clone(), depth.as_slice());
@@ -274,8 +313,7 @@ pub fn detect_cliffs_and_scheme_from_arrays(
         let mut contig_cliffs: Vec<DetectedCliff> = Vec::new();
 
         for (strand, s_arr, z_arr) in [('+', s_fwd.as_slice(), &zf), ('-', s_rev.as_slice(), &zr)] {
-            for i in 0..len {
-                let (mu_w, zi) = z_arr[i];
+            for (i, &(mu_w, zi)) in z_arr.iter().enumerate() {
                 // Keep Z >= 8.0 candidates for sensitive BED terminal matching; filter by params.z_threshold for de novo
                 if zi < 8.0 {
                     continue;
@@ -283,11 +321,11 @@ pub fn detect_cliffs_and_scheme_from_arrays(
                 let mut is_max = true;
                 let j_lo = i.saturating_sub(3);
                 let j_hi = (i + 3).min(len - 1);
-                for j in j_lo..=j_hi {
+                for (j, &(_, zj)) in z_arr.iter().enumerate().take(j_hi + 1).skip(j_lo) {
                     if j == i {
                         continue;
                     }
-                    if (j < i && z_arr[j].1 >= zi) || (j > i && z_arr[j].1 > zi) {
+                    if (j < i && zj >= zi) || (j > i && zj > zi) {
                         is_max = false;
                         break;
                     }
@@ -333,7 +371,9 @@ pub fn detect_cliffs_and_scheme_from_arrays(
 
                 let cat = if d_in < 10.0 || d_past < 5.0 || d_past < 0.20 * d_in {
                     CliffCategory::RejectDropoutOrEdge
-                } else if (strand == '+' && pos1 <= 5) || (strand == '-' && pos1 >= (len as u32).saturating_sub(4)) {
+                } else if (strand == '+' && pos1 <= 5)
+                    || (strand == '-' && pos1 >= (len as u32).saturating_sub(4))
+                {
                     CliffCategory::SegmentTerminus
                 } else if d_through < 10.0 || d_through < 0.05 * d_in {
                     CliffCategory::UnoverlappedInternal
@@ -380,11 +420,10 @@ pub fn detect_cliffs_and_scheme_from_arrays(
                 continue;
             }
             if cl.strand == '+' {
-                if (7..=9).any(|d| rev_positions.contains(&(cl.pos + d))) {
-                    cl.is_tn5_stagger_pair = true;
-                }
-            } else if (7..=9).any(|d| cl.pos > d && fwd_positions.contains(&(cl.pos - d))) {
-                cl.is_tn5_stagger_pair = true;
+                cl.is_tn5_stagger_pair = (7..=9).any(|d| rev_positions.contains(&(cl.pos + d)));
+            } else {
+                cl.is_tn5_stagger_pair =
+                    (7..=9).any(|d| cl.pos > d && fwd_positions.contains(&(cl.pos - d)));
             }
         }
 
@@ -401,9 +440,21 @@ pub fn detect_cliffs_and_scheme_from_arrays(
     for (sname, bed_primers) in bed_library {
         let relevant: Vec<&BedPrimerInterval> = bed_primers
             .iter()
-            .filter(|bp| depth_by_contig.contains_key(&bp.contig))
+            .filter(|bp| depth_by_contig.get(&bp.contig).is_some_and(|d| !d.is_empty()))
             .collect();
         if relevant.is_empty() {
+            continue;
+        }
+        // `flu_h5n1_universal` coordinates are strictly CDS-trimmed (`PP755589..PP755596`, `ATG..STOP`);
+        // disqualify it whenever any matched segment length differs from its `-` primer `bp.end` (e.g. UTR-inclusive reference).
+        if sname == "flu_h5n1_universal"
+            && relevant.iter().any(|bp| {
+                bp.strand == '-'
+                    && depth_by_contig
+                        .get(&bp.contig)
+                        .is_some_and(|d| (d.len() as u32) != bp.end)
+            })
+        {
             continue;
         }
         let n_tot = relevant.len();
@@ -423,9 +474,9 @@ pub fn detect_cliffs_and_scheme_from_arrays(
                 hits_5p += 1;
             }
             if p3 > 0
-                && valid_for_bed
-                    .iter()
-                    .any(|c| c.contig == bp.contig && c.strand == bp.strand && c.pos.abs_diff(p3) <= 3)
+                && valid_for_bed.iter().any(|c| {
+                    c.contig == bp.contig && c.strand == bp.strand && c.pos.abs_diff(p3) <= 3
+                })
             {
                 hits_3p += 1;
             }
@@ -440,7 +491,7 @@ pub fn detect_cliffs_and_scheme_from_arrays(
         scheme_scores.push(SchemeMatchScore {
             scheme_name: sname.clone(),
             n_primers_total: n_tot,
-             intact_5prime_hits: hits_5p,
+            intact_5prime_hits: hits_5p,
             intact_5prime_fraction: (f5 * 10000.0).round() / 10000.0,
             pretrimmed_3prime_hits: hits_3p,
             pretrimmed_3prime_fraction: (f3 * 10000.0).round() / 10000.0,
@@ -485,8 +536,33 @@ pub fn detect_cliffs_and_scheme_from_arrays(
         .first()
         .filter(|s| s.best_fraction >= params.bed_match_min_frac);
 
+    let all_bed_termini = best_bed.is_some_and(|win| {
+        let mut saw_any = false;
+        for bp in &bed_library[&win.scheme_name] {
+            let Some(&d_arr) = depth_by_contig.get(&bp.contig) else {
+                continue;
+            };
+            if d_arr.is_empty() {
+                continue;
+            }
+            saw_any = true;
+            let clen = d_arr.len() as u32;
+            let s = bp.start.clamp(1, clen);
+            let e = bp.end.clamp(s, clen);
+            let is_terminus = (bp.strand == '+' && s == 1) || (bp.strand == '-' && e == clen);
+            if !is_terminus {
+                return false;
+            }
+        }
+        saw_any
+    });
+
+    // Check `all_bed_termini` BEFORE `best_bed.is_some()` so whole-segment RT-PCR (`flu_h5n1_universal`,
+    // even with >= 4 internal rescue-tile cliffs) is classified as `"segment_end_amplicon"` (`H6`).
     let library_structure_inferred = if cov_frac < 0.50 && best_bed.is_none() {
         "low_coverage".to_string()
+    } else if all_bed_termini {
+        "segment_end_amplicon".to_string()
     } else if best_bed.is_some() || n_ov + n_un >= 4 {
         "tiled_amplicon".to_string()
     } else if n_term >= 2 {
@@ -498,17 +574,20 @@ pub fn detect_cliffs_and_scheme_from_arrays(
     let mut soft_mask_intervals = Vec::new();
     let (primer_scheme_inferred, primer_state, mask_policy) = if let Some(win) = best_bed {
         let bed_list = &bed_library[&win.scheme_name];
+        let is_pretrimmed = win.inferred_primer_state == "pretrimmed_at_3prime";
         let mut n_bed_active = 0usize;
         for bp in bed_list {
             let Some(&d_arr) = depth_by_contig.get(&bp.contig) else { continue };
+            if d_arr.is_empty() {
+                continue;
+            }
             let clen = d_arr.len() as u32;
             let s = bp.start.clamp(1, clen);
             let e = bp.end.clamp(s, clen);
-            // Only soft-mask intervals that have continuing through-coverage from an adjacent overlapping
-            // amplicon (`s > 1` on '+' or `e < clen` on '-'). For whole-segment Influenza A RT-PCR
-            // (`MBTuni12/13`), primers bind the 12/13-nt non-coding UTRs outside CDS-trimmed references
-            // (`PP755589..PP755596`, `ATG...STOP`), so `s == 1` and `e == clen` are unoverlapped segment
-            // termini where masking `[1..20]` would destroy start/stop codons!
+            // Only soft-mask intervals when primers are intact AND continuing through-coverage exists
+            // from an adjacent overlapping amplicon (`s > 1` on '+' or `e < clen` on '-').
+            // Pre-trimmed BAMs (`pretrimmed_at_3prime`) already have primer sequences removed prior to alignment
+            // and therefore emit 0 active soft-mask intervals!
             let is_terminus = (bp.strand == '+' && s == 1) || (bp.strand == '-' && e == clen);
             let d_through = if bp.strand == '+' {
                 if s > 1 {
@@ -521,11 +600,13 @@ pub fn detect_cliffs_and_scheme_from_arrays(
             } else {
                 0.0
             };
-            let active = !is_terminus && d_through >= 10.0;
+            let active = !is_pretrimmed && !is_terminus && d_through >= 10.0;
             if active {
                 n_bed_active += 1;
             }
-            let src_prefix = if is_terminus {
+            let src_prefix = if is_pretrimmed {
+                "bed_pretrimmed"
+            } else if is_terminus {
                 "bed_unoverlapped_terminus"
             } else {
                 "bed"
@@ -539,17 +620,26 @@ pub fn detect_cliffs_and_scheme_from_arrays(
                 source: format!("{}:{}:{}", src_prefix, win.scheme_name, bp.name),
             });
         }
-        // If all BED primers are unoverlapped segment termini (`n_bed_active == 0`, e.g. `flu_h5n1_universal`),
-        // soft-mask any empirical internal rescue-tile cliffs (`n_ov > 0`) AND state the terminal policy explicitly!
-        if n_bed_active == 0 {
+        if is_pretrimmed {
+            (
+                win.scheme_name.clone(),
+                win.inferred_primer_state.clone(),
+                "bed_adopted_pretrimmed".to_string(),
+            )
+        } else if all_bed_termini {
+            // Whole-segment primers (`flu_h5n1_universal`) are all unoverlapped segment termini (`n_bed_active == 0`);
+            // soft-mask any empirical internal rescue-tile cliffs (`n_ov > 0`) and state the terminal policy explicitly.
             for c in &non_tn5_strong {
                 if c.category != CliffCategory::OverlappedInternal {
                     continue;
                 }
-                let clen = depth_by_contig
-                    .get(&c.contig)
-                    .map(|d| d.len() as u32)
-                    .unwrap_or(c.pos);
+                let Some(&d_arr) = depth_by_contig.get(&c.contig) else {
+                    continue;
+                };
+                if d_arr.is_empty() {
+                    continue;
+                }
+                let clen = d_arr.len() as u32;
                 let (s, e) = if c.strand == '+' {
                     (c.pos, (c.pos + params.footprint_k - 1).min(clen))
                 } else {
@@ -570,23 +660,31 @@ pub fn detect_cliffs_and_scheme_from_arrays(
                 "segment_termini_unoverlapped_no_mask".to_string()
             };
             (win.scheme_name.clone(), win.inferred_primer_state.clone(), pol)
+        } else if n_bed_active == 0 {
+            (
+                win.scheme_name.clone(),
+                win.inferred_primer_state.clone(),
+                "bed_adopted_intact_no_overlap".to_string(),
+            )
         } else {
-            let pol = if win.inferred_primer_state == "intact_untrimmed" {
-                "bed_adopted_intact".to_string()
-            } else {
-                "bed_adopted_pretrimmed".to_string()
-            };
-            (win.scheme_name.clone(), win.inferred_primer_state.clone(), pol)
+            (
+                win.scheme_name.clone(),
+                win.inferred_primer_state.clone(),
+                "bed_adopted_intact".to_string(),
+            )
         }
     } else if n_ov > 0 {
         for c in &non_tn5_strong {
             if c.category != CliffCategory::OverlappedInternal {
                 continue;
             }
-            let clen = depth_by_contig
-                .get(&c.contig)
-                .map(|d| d.len() as u32)
-                .unwrap_or(c.pos);
+            let Some(&d_arr) = depth_by_contig.get(&c.contig) else {
+                continue;
+            };
+            if d_arr.is_empty() {
+                continue;
+            }
+            let clen = d_arr.len() as u32;
             let (s, e) = if c.strand == '+' {
                 (c.pos, (c.pos + params.footprint_k - 1).min(clen))
             } else {
@@ -613,7 +711,7 @@ pub fn detect_cliffs_and_scheme_from_arrays(
     // Build packed hex bitvector per contig over active overlapped mask intervals
     let mut reference_mask_bitvectors_hex = BTreeMap::new();
     for (cname, _, _, depth) in contig_arrays {
-        let n_bytes = (depth.len() + 7) / 8;
+        let n_bytes = depth.len().div_ceil(8);
         let mut bits = vec![0u8; n_bytes];
         for iv in &soft_mask_intervals {
             if &iv.contig == cname && iv.has_overlapping_through_coverage {
@@ -633,12 +731,16 @@ pub fn detect_cliffs_and_scheme_from_arrays(
         reference_mask_bitvectors_hex.insert(cname.clone(), hex);
     }
 
+    let pretrimmed_suspected = primer_state == "pretrimmed_at_3prime";
+
     PrimerReport {
         schema_version: "bircon-primers/1".to_string(),
         library_structure_inferred,
         primer_scheme_inferred,
         primer_state,
         mask_policy,
+        min_mapq: params.min_mapq,
+        pretrimmed_suspected,
         z_threshold: params.z_threshold,
         min_start_fraction: params.min_start_fraction,
         footprint_len_k: params.footprint_k,
@@ -685,36 +787,48 @@ pub fn analyze_bam_primers(
         .map(|k| vec![0i64; ref_seqs[k].len() + 2])
         .collect();
 
-    let mut n_mapped_reads = 0u64;
-    stream_bam_primary_reads(bam_path, &contig_names, ref_seqs, |r: BamRead| {
-        n_mapped_reads += 1;
-        let cidx = r.contig_idx;
-        let len = s_fwd[cidx].len() as u32;
-        if r.is_rev {
-            s_rev[cidx][(r.right_pos - 1) as usize] += 1;
-        } else {
-            s_fwd[cidx][(r.left_pos - 1) as usize] += 1;
-        }
-        // Fast approximate contiguous span coverage for cliff profiling (bases exact check for M blocks)
-        if !r.bases.is_empty() {
-            let mut seg_s = r.bases[0].r_pos;
-            let mut seg_e = seg_s;
-            for b in r.bases.iter().skip(1) {
-                if b.r_pos == seg_e + 1 {
-                    seg_e = b.r_pos;
-                } else {
-                    depth_diff[cidx][(seg_s - 1) as usize] += 1;
-                    depth_diff[cidx][(seg_e.min(len)) as usize] -= 1;
-                    seg_s = b.r_pos;
-                    seg_e = b.r_pos;
-                }
+    let stream_stats =
+        stream_bam_primary_reads(bam_path, &contig_names, ref_seqs, params.min_mapq, |r: BamRead| {
+            let cidx = r.contig_idx;
+            let len = s_fwd[cidx].len() as u32;
+            if len == 0 {
+                return Ok(());
             }
-            depth_diff[cidx][(seg_s - 1) as usize] += 1;
-            depth_diff[cidx][(seg_e.min(len)) as usize] -= 1;
+            if r.is_rev {
+                let idx = (r.right_pos.clamp(1, len) - 1) as usize;
+                s_rev[cidx][idx] += 1;
+            } else {
+                let idx = (r.left_pos.clamp(1, len) - 1) as usize;
+                s_fwd[cidx][idx] += 1;
+            }
+            // Fast approximate contiguous span coverage for cliff profiling (bases exact check for M blocks)
+            if !r.bases.is_empty() {
+                let mut seg_s = r.bases[0].r_pos;
+                let mut seg_e = seg_s;
+                for b in r.bases.iter().skip(1) {
+                    if b.r_pos == seg_e + 1 {
+                        seg_e = b.r_pos;
+                    } else {
+                        depth_diff[cidx][(seg_s - 1) as usize] += 1;
+                        depth_diff[cidx][(seg_e.min(len)) as usize] -= 1;
+                        seg_s = b.r_pos;
+                        seg_e = b.r_pos;
+                    }
+                }
+                depth_diff[cidx][(seg_s - 1) as usize] += 1;
+                depth_diff[cidx][(seg_e.min(len)) as usize] -= 1;
+            }
+            Ok(())
+        })?;
+    if stream_stats.primary_mapped_passing_mapq == 0 {
+        if stream_stats.primary_mapped_total > 0 {
+            anyhow::bail!(
+                "Zero primary mapped reads passing min_mapq={} in BAM {} ({} primary mapped reads were filtered out by MAPQ)",
+                params.min_mapq,
+                bam_path.display(),
+                stream_stats.primary_mapped_total
+            );
         }
-        Ok(())
-    })?;
-    if n_mapped_reads == 0 {
         anyhow::bail!(
             "Zero primary mapped reads in BAM {}; refusing to exit 0 on empty input",
             bam_path.display()
@@ -726,9 +840,9 @@ pub fn analyze_bam_primers(
         let len = s_fwd[cidx].len();
         let mut depth = vec![0u32; len];
         let mut cur = 0i64;
-        for i in 0..len {
+        for (i, slot) in depth.iter_mut().enumerate() {
             cur += depth_diff[cidx][i];
-            depth[i] = cur.max(0) as u32;
+            *slot = cur.max(0) as u32;
         }
         contig_arrays.push((
             contig_names[cidx].clone(),
@@ -741,7 +855,7 @@ pub fn analyze_bam_primers(
     let bed_lib = if let Some(bd) = bed_dir {
         load_bed_library(bd, ref_seqs)?
     } else {
-        BTreeMap::new()
+        default_bed_library(ref_seqs)
     };
 
     let mut report = detect_cliffs_and_scheme_from_arrays(&contig_arrays, &bed_lib, params);
@@ -767,6 +881,9 @@ pub fn analyze_bam_primers(
         }
         let Some(&cidx) = name_to_idx.get(cl.contig.as_str()) else { continue };
         let clen = ref_seqs[&cl.contig].len() as u32;
+        if clen == 0 {
+            continue;
+        }
         if cl.strand == '+' {
             let hi = (cl.pos + params.footprint_k - 1).min(clen);
             for p in cl.pos..=hi {
@@ -790,7 +907,7 @@ pub fn analyze_bam_primers(
     let mut p_alt_i_ref = 0u64;
     let k_u32 = params.footprint_k;
 
-    stream_bam_primary_reads(bam_path, &contig_names, ref_seqs, |r: BamRead| {
+    stream_bam_primary_reads(bam_path, &contig_names, ref_seqs, params.min_mapq, |r: BamRead| {
         if !r.can_pair_same_contig {
             return Ok(());
         }
@@ -822,6 +939,9 @@ pub fn analyze_bam_primers(
                 continue;
             }
             let rp = b1.r_pos;
+            if (rp as usize) > rseq.len() || rp == 0 {
+                continue;
+            }
             ov_bases += 1;
             let d5_1 = if m1.is_rev {
                 m1.right_pos.saturating_sub(rp)
@@ -841,14 +961,18 @@ pub fn analyze_bam_primers(
             }
 
             let ci_m1 = if m1.is_rev {
-                cliff_lookup_rev[cidx][rp as usize].filter(|&ci| m1.right_pos.abs_diff(report.cliffs[ci].pos) <= 2 && d5_1 < k_u32)
+                cliff_lookup_rev[cidx][rp as usize]
+                    .filter(|&ci| m1.right_pos.abs_diff(report.cliffs[ci].pos) <= 2 && d5_1 < k_u32)
             } else {
-                cliff_lookup_fwd[cidx][rp as usize].filter(|&ci| m1.left_pos.abs_diff(report.cliffs[ci].pos) <= 2 && d5_1 < k_u32)
+                cliff_lookup_fwd[cidx][rp as usize]
+                    .filter(|&ci| m1.left_pos.abs_diff(report.cliffs[ci].pos) <= 2 && d5_1 < k_u32)
             };
             let ci_m2 = if r.is_rev {
-                cliff_lookup_rev[cidx][rp as usize].filter(|&ci| r.right_pos.abs_diff(report.cliffs[ci].pos) <= 2 && d5_2 < k_u32)
+                cliff_lookup_rev[cidx][rp as usize]
+                    .filter(|&ci| r.right_pos.abs_diff(report.cliffs[ci].pos) <= 2 && d5_2 < k_u32)
             } else {
-                cliff_lookup_fwd[cidx][rp as usize].filter(|&ci| r.left_pos.abs_diff(report.cliffs[ci].pos) <= 2 && d5_2 < k_u32)
+                cliff_lookup_fwd[cidx][rp as usize]
+                    .filter(|&ci| r.left_pos.abs_diff(report.cliffs[ci].pos) <= 2 && d5_2 < k_u32)
             };
 
             if (ci_m1.is_some() && ci_m2.is_none() && d5_2 >= k_u32)
@@ -884,17 +1008,29 @@ pub fn analyze_bam_primers(
     report.mate_overlap = MateOverlapSummary {
         pairs_evaluated: pairs_eval,
         overlapping_q20_bases: ov_bases,
-        both_interior_mismatch_rate: ((int_dis as f64) / (int_tot.max(1) as f64) * 1e6).round() / 1e6,
+        both_interior_mismatch_rate: ((int_dis as f64) / (int_tot.max(1) as f64) * 1e6).round()
+            / 1e6,
         primer_ref_interior_alt: p_ref_i_alt,
         primer_alt_interior_ref: p_alt_i_ref,
-        asymmetry_ratio: (((p_ref_i_alt as f64) / (p_alt_i_ref.max(1) as f64)) * 100.0).round() / 100.0,
+        asymmetry_ratio: (((p_ref_i_alt as f64) / (p_alt_i_ref.max(1) as f64)) * 100.0).round()
+            / 100.0,
     };
+
+    // Compute `pretrimmed_suspected` AFTER `report.mate_overlap` is populated.
+    let tot_primer_interior_disc =
+        report.mate_overlap.primer_ref_interior_alt + report.mate_overlap.primer_alt_interior_ref;
+    report.pretrimmed_suspected = report.primer_state == "pretrimmed_at_3prime"
+        || (report.primer_scheme_inferred == "denovo"
+            && report.n_overlapped_internal_cliffs >= 4
+            && tot_primer_interior_disc >= 4
+            && report.mate_overlap.asymmetry_ratio < 1.5);
 
     Ok(report)
 }
 
-/// Fast per-contig soft-mask evaluator used by `call`, `consensus`, and `phasing`.
+/// Fast per-contig soft-mask evaluator used by `call`, `consensus`, and `demix`.
 pub struct CompiledSoftMask {
+    contig_lens: Vec<u32>,
     /// Per contig: `[0..=len]` list of `(fwd_outer_start, rev_outer_end)` boundaries requiring through-spanning reads
     fwd_start_bound: Vec<Vec<Option<u32>>>,
     rev_end_bound: Vec<Vec<Option<u32>>>,
@@ -906,13 +1042,17 @@ impl CompiledSoftMask {
         contig_names: &[String],
         ref_seqs: &BTreeMap<String, Vec<u8>>,
     ) -> Self {
-        let mut fwd_start_bound: Vec<Vec<Option<u32>>> = contig_names
+        let contig_lens: Vec<u32> = contig_names
             .iter()
-            .map(|k| vec![None; ref_seqs[k].len() + 2])
+            .map(|k| ref_seqs.get(k).map_or(0, |v| v.len() as u32))
             .collect();
-        let mut rev_end_bound: Vec<Vec<Option<u32>>> = contig_names
+        let mut fwd_start_bound: Vec<Vec<Option<u32>>> = contig_lens
             .iter()
-            .map(|k| vec![None; ref_seqs[k].len() + 2])
+            .map(|&clen| vec![None; (clen as usize) + 2])
+            .collect();
+        let mut rev_end_bound: Vec<Vec<Option<u32>>> = contig_lens
+            .iter()
+            .map(|&clen| vec![None; (clen as usize) + 2])
             .collect();
         let name_to_idx: HashMap<&str, usize> = contig_names
             .iter()
@@ -921,53 +1061,321 @@ impl CompiledSoftMask {
             .collect();
 
         if let Some(rep) = report {
-            for iv in &rep.soft_mask_intervals {
-                if !iv.has_overlapping_through_coverage {
-                    continue;
-                }
-                let Some(&cidx) = name_to_idx.get(iv.contig.as_str()) else { continue };
-                let clen = ref_seqs[&iv.contig].len() as u32;
-                let s = iv.start.clamp(1, clen);
-                let e = iv.end.clamp(s, clen);
-                if iv.strand == '+' {
-                    for p in s..=e {
-                        let slot = &mut fwd_start_bound[cidx][p as usize];
-                        *slot = Some(slot.map_or(s, |old| old.min(s)));
+            // Double-guard against activating soft-masks on pre-trimmed BAMs (even from precomputed JSON reports)
+            if rep.primer_state != "pretrimmed_at_3prime"
+                && rep.mask_policy != "bed_adopted_pretrimmed"
+            {
+                for iv in &rep.soft_mask_intervals {
+                    if !iv.has_overlapping_through_coverage {
+                        continue;
                     }
-                } else {
-                    for p in s..=e {
-                        let slot = &mut rev_end_bound[cidx][p as usize];
-                        *slot = Some(slot.map_or(e, |old| old.max(e)));
+                    let Some(&cidx) = name_to_idx.get(iv.contig.as_str()) else { continue };
+                    let clen = contig_lens[cidx];
+                    if clen == 0 {
+                        continue;
+                    }
+                    let s = iv.start.clamp(1, clen);
+                    let e = iv.end.clamp(s, clen);
+                    if iv.strand == '+' {
+                        for p in s..=e {
+                            let slot = &mut fwd_start_bound[cidx][p as usize];
+                            *slot = Some(slot.map_or(s, |old| old.min(s)));
+                        }
+                    } else {
+                        for p in s..=e {
+                            let slot = &mut rev_end_bound[cidx][p as usize];
+                            *slot = Some(slot.map_or(e, |old| old.max(e)));
+                        }
                     }
                 }
             }
         }
         Self {
+            contig_lens,
             fwd_start_bound,
             rev_end_bound,
         }
+    }
+
+    #[inline]
+    pub fn contig_len(&self, contig_idx: usize) -> u32 {
+        self.contig_lens.get(contig_idx).copied().unwrap_or(0)
     }
 
     /// Returns `true` if base `r_pos` on a read spanning `[left_pos, right_pos]` is primer-contaminated
     /// and therefore soft-masked (ineligible for allele counting while preserving alignment!).
     #[inline]
     pub fn is_masked(&self, contig_idx: usize, r_pos: u32, left_pos: u32, right_pos: u32) -> bool {
-        if let Some(fs) = self.fwd_start_bound[contig_idx][r_pos as usize] {
-            if left_pos >= fs.saturating_sub(3) {
-                return true;
-            }
+        if self
+            .fwd_start_bound
+            .get(contig_idx)
+            .and_then(|v| v.get(r_pos as usize))
+            .and_then(|&x| x)
+            .is_some_and(|fs| left_pos >= fs.saturating_sub(3))
+        {
+            return true;
         }
-        if let Some(re) = self.rev_end_bound[contig_idx][r_pos as usize] {
-            if right_pos <= re + 3 {
-                return true;
-            }
+        if self
+            .rev_end_bound
+            .get(contig_idx)
+            .and_then(|v| v.get(r_pos as usize))
+            .and_then(|&x| x)
+            .is_some_and(|re| right_pos <= re + 3)
+        {
+            return true;
         }
         false
     }
 
     #[inline]
     pub fn is_in_any_footprint(&self, contig_idx: usize, r_pos: u32) -> bool {
-        self.fwd_start_bound[contig_idx][r_pos as usize].is_some()
-            || self.rev_end_bound[contig_idx][r_pos as usize].is_some()
+        self.fwd_start_bound
+            .get(contig_idx)
+            .and_then(|v| v.get(r_pos as usize))
+            .and_then(|&x| x)
+            .is_some()
+            || self
+                .rev_end_bound
+                .get(contig_idx)
+                .and_then(|v| v.get(r_pos as usize))
+                .and_then(|&x| x)
+                .is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_pretrimmed_bed_produces_zero_active_masks() {
+        let sc2_len = 29_903usize;
+        let known = BTreeMap::from([("NC_045512.2".to_string(), vec![b'A'; sc2_len])]);
+        let bed_lib = default_bed_library(&known);
+        assert_eq!(bed_lib.len(), 4); // 3 SC2 ARTIC schemes + flu_h5n1_universal
+
+        let v41 = &bed_lib["artic_v4.1"];
+        let mut s_fwd = vec![0u32; sc2_len];
+        let mut s_rev = vec![0u32; sc2_len];
+        let depth = vec![120u32; sc2_len];
+
+        // Simulate reads pre-trimmed at 3' primer ends (`bp.end + 1` on '+', `bp.start - 1` on '-')
+        for bp in v41 {
+            if bp.strand == '+' {
+                let p3 = (bp.end + 1) as usize;
+                if (1..=sc2_len).contains(&p3) {
+                    s_fwd[p3 - 1] += 60;
+                }
+            } else if bp.start > 1 {
+                let p3 = (bp.start - 1) as usize;
+                if (1..=sc2_len).contains(&p3) {
+                    s_rev[p3 - 1] += 60;
+                }
+            }
+        }
+
+        let arrays = vec![("NC_045512.2".to_string(), s_fwd, s_rev, depth)];
+        let params = PrimerDetectParams::default();
+        let rep = detect_cliffs_and_scheme_from_arrays(&arrays, &bed_lib, &params);
+
+        assert_eq!(rep.primer_scheme_inferred, "artic_v4.1");
+        assert_eq!(rep.primer_state, "pretrimmed_at_3prime");
+        assert_eq!(rep.mask_policy, "bed_adopted_pretrimmed");
+        assert_eq!(rep.library_structure_inferred, "tiled_amplicon");
+        assert!(rep.pretrimmed_suspected);
+        assert_eq!(
+            rep.soft_mask_intervals
+                .iter()
+                .filter(|iv| iv.has_overlapping_through_coverage)
+                .count(),
+            0,
+            "pretrimmed BED must emit zero active soft-mask intervals"
+        );
+        assert!(
+            rep.soft_mask_intervals
+                .iter()
+                .all(|iv| !iv.source.starts_with("denovo_cliff:")),
+            "pretrimmed BED must not fall into denovo_cliff rescue loop"
+        );
+
+        // Verify CompiledSoftMask double-guard even if an interval had has_overlapping_through_coverage=true
+        let mut tampered = rep.clone();
+        tampered.soft_mask_intervals[0].has_overlapping_through_coverage = true;
+        let contig_names = vec!["NC_045512.2".to_string()];
+        let compiled = CompiledSoftMask::from_report(Some(&tampered), &contig_names, &known);
+        assert_eq!(compiled.contig_len(0), sc2_len as u32);
+        let iv0 = &tampered.soft_mask_intervals[0];
+        assert!(!compiled.is_in_any_footprint(0, iv0.start));
+        assert!(!compiled.is_masked(0, iv0.start, iv0.start, iv0.end + 100));
+    }
+
+    #[test]
+    fn test_intact_bed_masks_untrimmed_primer_bases() {
+        let sc2_len = 29_903usize;
+        let known = BTreeMap::from([("NC_045512.2".to_string(), vec![b'A'; sc2_len])]);
+        let bed_lib = default_bed_library(&known);
+        let v41 = &bed_lib["artic_v4.1"];
+
+        let mut s_fwd = vec![0u32; sc2_len];
+        let mut s_rev = vec![0u32; sc2_len];
+        let depth = vec![120u32; sc2_len];
+
+        // Simulate untrimmed 5' primer starts (`bp.start` on '+', `bp.end` on '-')
+        for bp in v41 {
+            if bp.strand == '+' {
+                s_fwd[(bp.start - 1) as usize] += 60;
+            } else {
+                s_rev[(bp.end - 1) as usize] += 60;
+            }
+        }
+
+        let arrays = vec![("NC_045512.2".to_string(), s_fwd, s_rev, depth)];
+        let rep =
+            detect_cliffs_and_scheme_from_arrays(&arrays, &bed_lib, &PrimerDetectParams::default());
+
+        assert_eq!(rep.primer_scheme_inferred, "artic_v4.1");
+        assert_eq!(rep.primer_state, "intact_untrimmed");
+        assert_eq!(rep.mask_policy, "bed_adopted_intact");
+        assert_eq!(rep.library_structure_inferred, "tiled_amplicon");
+        assert!(!rep.pretrimmed_suspected);
+        let active_cnt = rep
+            .soft_mask_intervals
+            .iter()
+            .filter(|iv| iv.has_overlapping_through_coverage)
+            .count();
+        assert!(active_cnt > 100, "expected active overlapped ARTIC v4.1 masks");
+
+        let contig_names = vec!["NC_045512.2".to_string()];
+        let mask = CompiledSoftMask::from_report(Some(&rep), &contig_names, &known);
+        assert_eq!(mask.contig_len(0), sc2_len as u32);
+
+        // Pick an internal '+' primer with `start > 200`:
+        let internal_fwd = rep
+            .soft_mask_intervals
+            .iter()
+            .find(|iv| iv.strand == '+' && iv.has_overlapping_through_coverage && iv.start > 200)
+            .expect("internal active + primer");
+        let p_mid = internal_fwd.start + 5;
+        // Read originating at this primer's 5' start IS masked at `p_mid`:
+        assert!(mask.is_masked(0, p_mid, internal_fwd.start, internal_fwd.start + 149));
+        // Overlapping read spanning across `internal_fwd.start` from an upstream amplicon is NOT masked:
+        assert!(!mask.is_masked(0, p_mid, internal_fwd.start - 80, internal_fwd.end + 40));
+
+        // Intact non-terminus BED with zero through-coverage (`n_bed_active == 0`) emits `bed_adopted_intact_no_overlap`
+        // and tolerates empty (`len == 0`) contigs without panicking:
+        let custom_bed = parse_primer_bed(
+            "NC_045512.2\t100\t125\tTILE1_L\t1\t+\nNC_045512.2\t375\t400\tTILE1_R\t1\t-\n",
+            &known,
+        );
+        let custom_lib = BTreeMap::from([("single_tile".to_string(), custom_bed)]);
+        let mut sf_single = vec![0u32; 600];
+        let mut sr_single = vec![0u32; 600];
+        let mut dp_single = vec![0u32; 600];
+        for d in &mut dp_single[100..400] {
+            *d = 80;
+        }
+        sf_single[100] = 75;
+        sr_single[399] = 75;
+        let rep_no_ov = detect_cliffs_and_scheme_from_arrays(
+            &[
+                ("NC_045512.2".to_string(), sf_single, sr_single, dp_single),
+                ("EMPTY_CONTIG".to_string(), Vec::new(), Vec::new(), Vec::new()),
+            ],
+            &custom_lib,
+            &PrimerDetectParams::default(),
+        );
+        assert_eq!(rep_no_ov.primer_scheme_inferred, "single_tile");
+        assert_eq!(rep_no_ov.primer_state, "intact_untrimmed");
+        assert_eq!(rep_no_ov.mask_policy, "bed_adopted_intact_no_overlap");
+    }
+
+    #[test]
+    fn test_flu_universal_inferred_as_segment_end_amplicon() {
+        let segs: &[(&str, usize)] = &[
+            ("PB2", 2280),
+            ("PB1", 2274),
+            ("PA", 2151),
+            ("HA", 1704),
+            ("NP", 1497),
+            ("NA", 1410),
+            ("MP", 982),
+            ("NS", 838),
+        ];
+        let known: BTreeMap<String, Vec<u8>> = segs
+            .iter()
+            .map(|&(name, len)| (name.to_string(), vec![b'A'; len]))
+            .collect();
+        let bed_lib = default_bed_library(&known);
+        assert!(bed_lib.contains_key("flu_h5n1_universal"));
+
+        // Include 4 internal rescue-tile cliffs (`n_ov >= 4`) alongside the 16 segment termini (`H6`)
+        let mut arrays = Vec::new();
+        for &(name, len) in segs {
+            let mut sf = vec![0u32; len];
+            let mut sr = vec![0u32; len];
+            let dp = vec![150u32; len];
+            sf[0] = 80;
+            sr[len - 1] = 80;
+            if name == "PB2" || name == "HA" {
+                sf[400] = 75;
+                sr[800] = 75;
+            }
+            arrays.push((name.to_string(), sf, sr, dp));
+        }
+
+        let rep =
+            detect_cliffs_and_scheme_from_arrays(&arrays, &bed_lib, &PrimerDetectParams::default());
+        assert_eq!(rep.primer_scheme_inferred, "flu_h5n1_universal");
+        assert_eq!(
+            rep.library_structure_inferred, "segment_end_amplicon",
+            "whole-segment flu_h5n1_universal must stay segment_end_amplicon even with >=4 rescue cliffs (H6)"
+        );
+        assert_eq!(
+            rep.mask_policy,
+            "segment_termini_unoverlapped_plus_denovo_internal_cliffs"
+        );
+        // Segment termini (1..=20 and clen-19..=clen) remain unmasked, while internal rescue cliffs are masked:
+        assert!(rep
+            .soft_mask_intervals
+            .iter()
+            .filter(|iv| iv.source.starts_with("bed_unoverlapped_terminus:"))
+            .all(|iv| !iv.has_overlapping_through_coverage));
+        assert_eq!(
+            rep.soft_mask_intervals
+                .iter()
+                .filter(|iv| iv.has_overlapping_through_coverage)
+                .count(),
+            4
+        );
+
+        // Disqualify `flu_h5n1_universal` when segment lengths include UTRs (`!= bp.end`):
+        let mut utr_arrays = Vec::new();
+        for &(name, len) in segs {
+            let utr_len = len + 45;
+            let mut sf = vec![0u32; utr_len];
+            let mut sr = vec![0u32; utr_len];
+            let dp = vec![150u32; utr_len];
+            sf[0] = 80;
+            sr[utr_len - 1] = 80;
+            utr_arrays.push((name.to_string(), sf, sr, dp));
+        }
+        let rep_utr = detect_cliffs_and_scheme_from_arrays(
+            &utr_arrays,
+            &bed_lib,
+            &PrimerDetectParams::default(),
+        );
+        assert_ne!(
+            rep_utr.primer_scheme_inferred, "flu_h5n1_universal",
+            "UTR-inclusive flu contigs must disqualify CDS-coordinate flu_h5n1_universal"
+        );
+        assert_eq!(rep_utr.library_structure_inferred, "segment_end_amplicon");
+        assert_eq!(
+            rep_utr
+                .soft_mask_intervals
+                .iter()
+                .filter(|iv| iv.has_overlapping_through_coverage)
+                .count(),
+            0
+        );
     }
 }
