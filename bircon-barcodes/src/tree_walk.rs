@@ -70,29 +70,65 @@ pub fn parse_splice_barcode(formula: &str) -> Result<Vec<SpliceSegment>> {
     Ok(out)
 }
 
-/// Expand a Pango lineage name using `alias_key.json` rules while preserving `X*` recombinant roots.
-/// Example: with `{"JN": "B.1.1.529.2.86.1", "XBB": ["BJ.1", "BM.1.1.1"]}`,
-///   `JN.1` -> `B.1.1.529.2.86.1.1`, whereas `XBB.1.5` keeps root `XBB` (`is_recombinant = true`).
+/// Expand a Pango lineage name using `alias_key.json` rules while preserving recombinant roots.
+///
+/// Supports:
+/// - Bare aliases without suffixes (e.g. `"JN"` -> `"B.1.1.529.2.86.1"`, `"EG"` -> `"XBB.1.9.2"`)
+/// - Iterative multi-hop aliases (e.g. `"HK.3"` -> `"EG.5.1.1.3"` -> `"XBB.1.9.2.5.1.1.3"`)
+/// - Array-valued recombinant roots in `alias_key.json` (both `X*` such as `"XBB": ["BJ.1", "BM.1.1.1"]`
+///   and non-`X` array-valued recombinant entries)
+/// - Rejecting malformed empty/dot-delimited names such as trailing-dot `"JN."` (`("JN.", false)`).
 pub fn expand_pango_alias(
     lineage: &str,
     alias_map: &BTreeMap<String, serde_json::Value>,
 ) -> (String, bool) {
-    if lineage.starts_with('X') {
-        return (lineage.to_string(), true);
+    if lineage.is_empty()
+        || lineage.trim() != lineage
+        || lineage.split('.').any(|seg| seg.is_empty())
+    {
+        return (lineage.to_string(), false);
     }
-    if let Some((prefix, rest)) = lineage.split_once('.') {
-        if let Some(val) = alias_map.get(prefix) {
-            if let Some(expanded) = val.as_str() {
-                if !expanded.is_empty() {
-                    if expanded.starts_with('X') {
-                        return (format!("{}.{}", expanded, rest), true);
-                    }
-                    return (format!("{}.{}", expanded, rest), false);
+
+    let mut cur = lineage.to_string();
+    let mut visited_prefixes = std::collections::BTreeSet::new();
+
+    loop {
+        let (prefix, rest) = match cur.split_once('.') {
+            Some((p, r)) => (p, Some(r)),
+            None => (cur.as_str(), None),
+        };
+
+        if !visited_prefixes.insert(prefix.to_string()) {
+            let is_rec = prefix.starts_with('X');
+            return (cur, is_rec);
+        }
+
+        match alias_map.get(prefix) {
+            Some(val) => {
+                if let Some(arr) = val.as_array() {
+                    let is_rec = !arr.is_empty() || prefix.starts_with('X');
+                    return (cur, is_rec);
                 }
+                if let Some(target) = val.as_str() {
+                    if target.is_empty() || target.split('.').any(|seg| seg.is_empty()) {
+                        let is_rec = prefix.starts_with('X');
+                        return (cur, is_rec);
+                    }
+                    cur = match rest {
+                        Some(r) => format!("{}.{}", target, r),
+                        None => target.to_string(),
+                    };
+                    continue;
+                }
+                let is_rec = prefix.starts_with('X');
+                return (cur, is_rec);
+            }
+            None => {
+                let is_rec = prefix.starts_with('X');
+                return (cur, is_rec);
             }
         }
     }
-    (lineage.to_string(), false)
 }
 
 /// Walk from root to `target_node_id` on an UShER tree, tracking net allele state per 1-based position
@@ -268,5 +304,110 @@ mod tests {
             .into_iter()
             .collect();
         assert_eq!(xbb15, expected);
+    }
+
+    #[test]
+    fn test_expand_pango_alias_bare_multihop_trailing_dot_and_array_recombinants() {
+        let alias_map: BTreeMap<String, serde_json::Value> = serde_json::from_value(
+            serde_json::json!({
+                "A": "",
+                "B": "",
+                "BA": "B.1.1.529",
+                "JN": "BA.2.86.1",
+                "XBB": ["BJ.1", "BM.1.1.1"],
+                "EG": "XBB.1.9.2",
+                "HK": "EG.5.1.1",
+                "REC": ["BA.1", "BA.2"],
+                "RB": "REC.1",
+                "CYCA": "CYCB.1",
+                "CYCB": "CYCA.1"
+            }),
+        )
+        .unwrap();
+
+        // Bare and multi-hop non-recombinant aliases
+        assert_eq!(
+            expand_pango_alias("JN", &alias_map),
+            ("B.1.1.529.2.86.1".to_string(), false)
+        );
+        assert_eq!(
+            expand_pango_alias("JN.1", &alias_map),
+            ("B.1.1.529.2.86.1.1".to_string(), false)
+        );
+        assert_eq!(
+            expand_pango_alias("B.1", &alias_map),
+            ("B.1".to_string(), false)
+        );
+
+        // Bare and multi-hop recombinant aliases (X* and array-valued roots)
+        assert_eq!(
+            expand_pango_alias("EG", &alias_map),
+            ("XBB.1.9.2".to_string(), true)
+        );
+        assert_eq!(
+            expand_pango_alias("HK", &alias_map),
+            ("XBB.1.9.2.5.1.1".to_string(), true)
+        );
+        assert_eq!(
+            expand_pango_alias("HK.3", &alias_map),
+            ("XBB.1.9.2.5.1.1.3".to_string(), true)
+        );
+        assert_eq!(
+            expand_pango_alias("XBB", &alias_map),
+            ("XBB".to_string(), true)
+        );
+        assert_eq!(
+            expand_pango_alias("XBB.1.5", &alias_map),
+            ("XBB.1.5".to_string(), true)
+        );
+        assert_eq!(
+            expand_pango_alias("XEC.2", &alias_map),
+            ("XEC.2".to_string(), true)
+        );
+
+        // Non-X array-valued recombinant root and its sublineage alias
+        assert_eq!(
+            expand_pango_alias("REC", &alias_map),
+            ("REC".to_string(), true)
+        );
+        assert_eq!(
+            expand_pango_alias("REC.4", &alias_map),
+            ("REC.4".to_string(), true)
+        );
+        assert_eq!(
+            expand_pango_alias("RB", &alias_map),
+            ("REC.1".to_string(), true)
+        );
+        assert_eq!(
+            expand_pango_alias("RB.2", &alias_map),
+            ("REC.1.2".to_string(), true)
+        );
+
+        // Reject malformed trailing/leading/empty dot segments
+        assert_eq!(
+            expand_pango_alias("JN.", &alias_map),
+            ("JN.".to_string(), false)
+        );
+        assert_eq!(
+            expand_pango_alias("XBB.", &alias_map),
+            ("XBB.".to_string(), false)
+        );
+        assert_eq!(
+            expand_pango_alias(".1", &alias_map),
+            (".1".to_string(), false)
+        );
+        assert_eq!(
+            expand_pango_alias("JN..1", &alias_map),
+            ("JN..1".to_string(), false)
+        );
+        assert_eq!(
+            expand_pango_alias("", &alias_map),
+            ("".to_string(), false)
+        );
+
+        // Malformed cyclic alias map terminates safely
+        let (cyc_out, cyc_rec) = expand_pango_alias("CYCA.2", &alias_map);
+        assert!(!cyc_rec);
+        assert!(cyc_out.ends_with(".2"));
     }
 }

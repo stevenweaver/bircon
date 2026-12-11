@@ -1,7 +1,7 @@
-<tool id="bircon_mosaic_gate" name="bircon gate-mosaic" version="0.1.0+galaxy0" profile="23.0">
+<tool id="bircon_mosaic_gate" name="bircon gate-mosaic" version="0.2.0+galaxy0" profile="23.0">
     <description>Hard workflow gate withholding chimeric mixture consensus FASTAs before EGGMAN / rhiztype mosaic calling</description>
     <requirements>
-        <requirement type="package" version="0.1.0">bircon</requirement>
+        <requirement type="package" version="0.2.0">bircon</requirement>
     </requirements>
     <command detect_errors="exit_code"><![CDATA[
         bircon gate-mosaic

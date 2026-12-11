@@ -1,6 +1,6 @@
 //! Deterministic barcode sidecar derivation consuming read-only EGGMAN packs.
 
-pub mod sha256;
+pub use bircon_sha256 as sha256;
 pub mod tree_walk;
 
 use anyhow::{ bail, Context, Result };
@@ -13,6 +13,11 @@ use crate::sha256::sha256_bytes;
 use crate::tree_walk::{
     derive_recombinant_alleles, parse_splice_barcode, NucMut, RecombinantSpec,
 };
+
+pub type AlleleMap = BTreeMap<u32, char>;
+type CertifiedProfileMap = BTreeMap<String, (String, Vec<u8>)>;
+type LineageAlleleRecord = (String, String, Option<String>, AlleleMap);
+type DonorSignatureGroup = (Vec<String>, AlleleMap);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EggmanLandmark {
@@ -170,7 +175,7 @@ pub fn parse_fasta_ordered(text: &str) -> Result<Vec<(String, Vec<u8>)>> {
     Ok(records)
 }
 
-fn parse_certified_tsv(text: &str) -> Result<BTreeMap<String, (String, Vec<u8>)>> {
+fn parse_certified_tsv(text: &str) -> Result<CertifiedProfileMap> {
     let mut out = BTreeMap::new();
     for line in text.lines() {
         let s = line.trim();
@@ -281,10 +286,18 @@ pub fn build_sidecar_from_pack(
 
         let c_start = manifest.coding_start;
         let c_end = manifest.coding_end;
+        if c_start < 1 || c_end < c_start || c_end > manifest.ref_full_len {
+            bail!(
+                "Invalid manifest coding interval {}..={} for ref_full_len {}",
+                c_start,
+                c_end,
+                manifest.ref_full_len
+            );
+        }
 
         // Build parental allele maps in 1-based coordinates across coding_start..=coding_end
-        let mut lineage_alleles: Vec<(String, String, Option<String>, BTreeMap<u32, char>)> = Vec::new();
-        let mut donor_map: BTreeMap<String, BTreeMap<u32, char>> = BTreeMap::new();
+        let mut lineage_alleles: Vec<LineageAlleleRecord> = Vec::new();
+        let mut donor_map: BTreeMap<String, AlleleMap> = BTreeMap::new();
 
         for (pname, pseq) in &profiles {
             if pseq.len() != ref_seq.len() {
@@ -300,10 +313,12 @@ pub fn build_sidecar_from_pack(
                 }
             }
             donor_map.insert(pname.clone(), amap.clone());
-            let xw = crosswalk_by_trunk
-                .get(pname)
-                .cloned()
-                .or_else(|| Some(pname.clone()));
+            let xw = Some(
+                crosswalk_by_trunk
+                    .get(pname)
+                    .cloned()
+                    .unwrap_or_else(|| pname.clone()),
+            );
             lineage_alleles.push((pname.clone(), "Parental_Trunk".to_string(), xw, amap));
         }
 
@@ -325,9 +340,12 @@ pub fn build_sidecar_from_pack(
                 if let Some((_cat, cert_coding_seq)) = certified_map.get(&ce.label) {
                     let expected_coding_len = (c_end - c_start + 1) as usize;
                     if cert_coding_seq.len() == expected_coding_len {
-                        for offset in 0..expected_coding_len {
+                        for (offset, &cb) in cert_coding_seq
+                            .iter()
+                            .enumerate()
+                            .take(expected_coding_len)
+                        {
                             let pos = c_start + offset as u32;
-                            let cb = cert_coding_seq[offset];
                             if !is_acgt(cb) {
                                 continue;
                             }
@@ -405,9 +423,28 @@ pub fn build_sidecar_from_pack(
         });
     } else {
         // Multi-segment pathogen (e.g. Influenza A 8-segment pack)
+        for (dname, dseq_full) in &profiles {
+            if dseq_full.len() != manifest.ref_full_len as usize {
+                bail!(
+                    "Profile {} length {} != manifest ref_full_len {}",
+                    dname,
+                    dseq_full.len(),
+                    manifest.ref_full_len
+                );
+            }
+        }
         let n_donors = profiles.len();
         for lm in &manifest.landmarks {
             let seg_name = &lm.short_name;
+            if lm.start < 1 || lm.end < lm.start || lm.end > manifest.ref_full_len {
+                bail!(
+                    "Invalid landmark '{}' interval {}..={} for ref_full_len {}",
+                    seg_name,
+                    lm.start,
+                    lm.end,
+                    manifest.ref_full_len
+                );
+            }
             let seg_len = lm.end - lm.start + 1;
             let g_start0 = (lm.start - 1) as usize;
             let g_end0 = lm.end as usize;
@@ -428,8 +465,16 @@ pub fn build_sidecar_from_pack(
 
             // Group any segment-identical donor profiles into identifiable equivalence classes
             // while preserving total_lineages_searched = n_donors (10) for MDL penalty!
-            let mut by_allele_signature: Vec<(Vec<String>, BTreeMap<u32, char>)> = Vec::new();
+            let mut by_allele_signature: Vec<DonorSignatureGroup> = Vec::new();
             for (dname, dseq_full) in &profiles {
+                if dseq_full.len() != manifest.ref_full_len as usize {
+                    bail!(
+                        "Profile {} length {} != manifest ref_full_len {}",
+                        dname,
+                        dseq_full.len(),
+                        manifest.ref_full_len
+                    );
+                }
                 let dseg = &dseq_full[g_start0..g_end0];
                 let acgt_bases = dseg.iter().filter(|&&b| is_acgt(b)).count();
                 // Skip unsequenced / N-masked segments in partial reassortant donor profiles so they
@@ -438,9 +483,7 @@ pub fn build_sidecar_from_pack(
                     continue;
                 }
                 let mut amap = BTreeMap::new();
-                for offset in 0..(seg_len as usize) {
-                    let rb = seg_ref[offset];
-                    let db = dseg[offset];
+                for (offset, (&rb, &db)) in seg_ref.iter().zip(dseg.iter()).enumerate() {
                     if is_acgt(rb) && is_acgt(db) && db != rb {
                         amap.insert((offset + 1) as u32, db as char);
                     }
@@ -575,4 +618,217 @@ pub fn format_sidecar_tsv(sidecar: &BarcodeSidecar) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_pack_dir(tag: &str) -> std::path::PathBuf {
+        let id = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "bircon_barcodes_test_{}_{}_{}",
+            tag,
+            std::process::id(),
+            id
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn test_single_contig_coding_bounds_and_truncated_profile() {
+        let opts = BuildOptions {
+            include_certified_recombinants: false,
+            designation_release: None,
+            usher_tree_date: None,
+        };
+
+        // 1. coding_start == 0
+        let d0 = temp_pack_dir("c_start_zero");
+        fs::write(
+            d0.join("manifest.json"),
+            r#"{
+                "pathogen_name": "SC2",
+                "reference_name": "NC_045512.2",
+                "pack_version": "0.2.0",
+                "snapshot_date": "2026-01-01",
+                "ref_full_len": 12,
+                "coding_start": 0,
+                "coding_end": 12,
+                "is_segmented": false,
+                "forbid_intra_segment_recomb": false,
+                "landmarks": []
+            }"#,
+        )
+        .unwrap();
+        fs::write(d0.join("profiles.fasta"), ">B\nAAAAAAAAAAAA\n").unwrap();
+        assert!(build_sidecar_from_pack(&d0, None, &opts).is_err());
+        let _ = fs::remove_dir_all(&d0);
+
+        // 2. coding_start > coding_end (guards against c_end - c_start + 1 underflow)
+        let d1 = temp_pack_dir("c_inverted");
+        fs::write(
+            d1.join("manifest.json"),
+            r#"{
+                "pathogen_name": "SC2",
+                "reference_name": "NC_045512.2",
+                "pack_version": "0.2.0",
+                "snapshot_date": "2026-01-01",
+                "ref_full_len": 12,
+                "coding_start": 10,
+                "coding_end": 5,
+                "is_segmented": false,
+                "forbid_intra_segment_recomb": false,
+                "landmarks": []
+            }"#,
+        )
+        .unwrap();
+        fs::write(d1.join("profiles.fasta"), ">B\nAAAAAAAAAAAA\n").unwrap();
+        assert!(build_sidecar_from_pack(&d1, None, &opts).is_err());
+        let _ = fs::remove_dir_all(&d1);
+
+        // 3. coding_end > ref_full_len
+        let d2 = temp_pack_dir("c_exceeds");
+        fs::write(
+            d2.join("manifest.json"),
+            r#"{
+                "pathogen_name": "SC2",
+                "reference_name": "NC_045512.2",
+                "pack_version": "0.2.0",
+                "snapshot_date": "2026-01-01",
+                "ref_full_len": 12,
+                "coding_start": 1,
+                "coding_end": 15,
+                "is_segmented": false,
+                "forbid_intra_segment_recomb": false,
+                "landmarks": []
+            }"#,
+        )
+        .unwrap();
+        fs::write(d2.join("profiles.fasta"), ">B\nAAAAAAAAAAAA\n").unwrap();
+        assert!(build_sidecar_from_pack(&d2, None, &opts).is_err());
+        let _ = fs::remove_dir_all(&d2);
+
+        // 4. Truncated secondary profile
+        let d3 = temp_pack_dir("c_trunc_prof");
+        fs::write(
+            d3.join("manifest.json"),
+            r#"{
+                "pathogen_name": "SC2",
+                "reference_name": "NC_045512.2",
+                "pack_version": "0.2.0",
+                "snapshot_date": "2026-01-01",
+                "ref_full_len": 12,
+                "coding_start": 1,
+                "coding_end": 12,
+                "is_segmented": false,
+                "forbid_intra_segment_recomb": false,
+                "landmarks": []
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            d3.join("profiles.fasta"),
+            ">B\nAAAAAAAAAAAA\n>BA.1\nAAAAAA\n",
+        )
+        .unwrap();
+        assert!(build_sidecar_from_pack(&d3, None, &opts).is_err());
+        let _ = fs::remove_dir_all(&d3);
+    }
+
+    #[test]
+    fn test_segmented_landmark_bounds_and_truncated_profile() {
+        let opts = BuildOptions {
+            include_certified_recombinants: false,
+            designation_release: None,
+            usher_tree_date: None,
+        };
+
+        // 1. Inverted landmark lm.start > lm.end (must error cleanly BEFORE lm.end - lm.start + 1)
+        let d_inv = temp_pack_dir("seg_inv_lm");
+        fs::write(
+            d_inv.join("manifest.json"),
+            r#"{
+                "pathogen_name": "FluA",
+                "reference_name": "FluA-8seg",
+                "pack_version": "0.2.0",
+                "snapshot_date": "2026-01-01",
+                "ref_full_len": 12,
+                "coding_start": 1,
+                "coding_end": 12,
+                "is_segmented": true,
+                "forbid_intra_segment_recomb": true,
+                "landmarks": [
+                    {"short_name": "HA", "start": 8, "end": 4}
+                ]
+            }"#,
+        )
+        .unwrap();
+        fs::write(d_inv.join("profiles.fasta"), ">D1\nAAAAAAAAAAAA\n").unwrap();
+        assert!(build_sidecar_from_pack(&d_inv, None, &opts).is_err());
+        let _ = fs::remove_dir_all(&d_inv);
+
+        // 2. Landmark start == 0 and landmark end > ref_full_len
+        for (start, end, tag) in [(0u32, 6u32, "seg_zero_lm"), (7u32, 16u32, "seg_oob_lm")] {
+            let d = temp_pack_dir(tag);
+            fs::write(
+                d.join("manifest.json"),
+                format!(
+                    r#"{{
+                        "pathogen_name": "FluA",
+                        "reference_name": "FluA-8seg",
+                        "pack_version": "0.2.0",
+                        "snapshot_date": "2026-01-01",
+                        "ref_full_len": 12,
+                        "coding_start": 1,
+                        "coding_end": 12,
+                        "is_segmented": true,
+                        "forbid_intra_segment_recomb": true,
+                        "landmarks": [
+                            {{"short_name": "HA", "start": {}, "end": {}}}
+                        ]
+                    }}"#,
+                    start, end
+                ),
+            )
+            .unwrap();
+            fs::write(d.join("profiles.fasta"), ">D1\nAAAAAAAAAAAA\n").unwrap();
+            assert!(build_sidecar_from_pack(&d, None, &opts).is_err());
+            let _ = fs::remove_dir_all(&d);
+        }
+
+        // 3. Truncated donor profile in segmented pack (must return Err instead of slice panic)
+        let d_trunc = temp_pack_dir("seg_trunc_donor");
+        fs::write(
+            d_trunc.join("manifest.json"),
+            r#"{
+                "pathogen_name": "FluA",
+                "reference_name": "FluA-8seg",
+                "pack_version": "0.2.0",
+                "snapshot_date": "2026-01-01",
+                "ref_full_len": 12,
+                "coding_start": 1,
+                "coding_end": 12,
+                "is_segmented": true,
+                "forbid_intra_segment_recomb": true,
+                "landmarks": [
+                    {"short_name": "HA", "start": 1, "end": 6},
+                    {"short_name": "NA", "start": 7, "end": 12}
+                ]
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            d_trunc.join("profiles.fasta"),
+            ">D1\nAAAAAAAAAAAA\n>D2_TRUNCATED\nAAAAAA\n",
+        )
+        .unwrap();
+        let err = build_sidecar_from_pack(&d_trunc, None, &opts).unwrap_err();
+        assert!(err.to_string().contains("D2_TRUNCATED"));
+        let _ = fs::remove_dir_all(&d_trunc);
+    }
 }

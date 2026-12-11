@@ -44,7 +44,7 @@ classes:
       Sibling of PrecomputedResult (which has per-sequence cardinality).
     attributes:
       schema_version:
-        description: Schema version tag (e.g. bircon-sample-mixture/1).
+        description: Schema version tag (e.g. bircon-sample-mixture/2).
         required: true
         range: string
       run_id:
@@ -88,9 +88,10 @@ classes:
         description: Count of divergent defining position pairs spanned by >= 5 fragments that actively discriminate cis vs trans.
         required: true
         range: integer
-      breakpoint_ci:
-        description: Tightest fragment-bracketed recombination breakpoint interval when verdict is ISOLATE_MOSAIC.
+      breakpoints:
+        description: Fragment-bracketed recombination breakpoint intervals when verdict is ISOLATE_MOSAIC (supports multi-breakpoint mosaics such as A -> B -> A).
         required: false
+        multivalued: true
         range: BreakpointInterval
       identifiability:
         description: Sample-specific covered-site barcode identifiability, dropout accounting, Gram conditioning, and KKT convergence certificate.
@@ -105,13 +106,17 @@ classes:
         description: Cross-segment donor constellation concordance and reassortment summary when is_segmented is true.
         required: false
         range: SegmentConcordance
+      phasing_details:
+        description: Detailed fragment-level cis/trans pair phasing summary and top pair contingency evidence (populated in single-contig BAM mode).
+        required: false
+        range: PhasingSummary
       provenance:
         description: Reproducible workflow, pack, barcode-snapshot, and primer-masking provenance.
         required: true
         range: MixtureProvenance
 
   AbundanceEstimate:
-    description: Estimated relative abundance, covered-site equivalence class membership, and 95% profile/Fisher confidence interval for one lineage class or segment donor.
+    description: Estimated relative abundance, covered-site equivalence class membership, and 95% profile-likelihood confidence interval for one lineage class or segment donor.
     attributes:
       lineage:
         description: Barcode lineage or covered-site equivalence class display label (e.g. "XBB | XBB.1.5").
@@ -239,6 +244,10 @@ classes:
       solver_converged:
         required: true
         range: boolean
+      coverage_assumed_from_median:
+        description: True only when variant-table input lacked explicit covered_intervals and fell back to contig median depth at absent barcode sites.
+        required: true
+        range: boolean
 
   BreakpointInterval:
     description: Fragment-spanned recombination breakpoint interval and supporting 2x2 contingency counts.
@@ -288,6 +297,92 @@ classes:
         required: true
         range: integer
 
+  PairPhasingEvidence:
+    description: Fragment 2x2 co-occurrence contingency table and statistical classification for one divergent defining position pair between two candidate lineages.
+    attributes:
+      contig:
+        required: true
+        range: string
+      lineage_a:
+        required: true
+        range: string
+      lineage_b:
+        required: true
+        range: string
+      pos1:
+        required: true
+        range: integer
+      pos2:
+        required: true
+        range: integer
+      base_a1:
+        required: true
+        range: string
+      base_b1:
+        required: true
+        range: string
+      base_a2:
+        required: true
+        range: string
+      base_b2:
+        required: true
+        range: string
+      n11:
+        required: true
+        range: integer
+      n12:
+        required: true
+        range: integer
+      n21:
+        required: true
+        range: integer
+      n22:
+        required: true
+        range: integer
+      p_fisher:
+        required: false
+        range: float
+      p_mosaic_binomial:
+        required: false
+        range: float
+      log2_odds_ratio:
+        required: true
+        range: float
+      classification:
+        description: Pair classification (TRANS_MIXTURE, CIS_MOSAIC_AB, CIS_MOSAIC_BA, MONOMORPHIC_A, MONOMORPHIC_B, or UNINFORMATIVE).
+        required: true
+        range: string
+
+  PhasingSummary:
+    description: Fragment-level physical cis/trans phasing summary, clustered breakpoint intervals, and top pair contingency evidence.
+    attributes:
+      verdict:
+        required: true
+        range: CisTransVerdict
+      n_informative_pairs:
+        required: true
+        range: integer
+      n_spanned_divergent_pairs:
+        required: true
+        range: integer
+      n_total_divergent_pairs:
+        required: true
+        range: integer
+      n_trans_mixture_pairs:
+        required: true
+        range: integer
+      n_cis_mosaic_pairs:
+        required: true
+        range: integer
+      breakpoints:
+        required: false
+        multivalued: true
+        range: BreakpointInterval
+      top_pair_evidence:
+        required: false
+        multivalued: true
+        range: PairPhasingEvidence
+
   SegmentMixtureResult:
     description: Independent Beta-Binomial MDL deconvolution result for one viral genomic segment.
     attributes:
@@ -328,12 +423,39 @@ classes:
       n_informative_pairs:
         required: true
         range: integer
-      breakpoint_ci:
+      breakpoints:
         required: false
+        multivalued: true
         range: BreakpointInterval
       identifiability:
         required: true
         range: ContigIdentifiability
+
+  SegmentDonorEntry:
+    description: Two-attribute LinkML SimpleDict entry mapping a viral segment short name to its dominant donor class identifier.
+    attributes:
+      segment:
+        description: Viral genomic segment short name (e.g. PB2, PB1, PA, HA, NP, NA, MP, NS).
+        identifier: true
+        required: true
+        range: string
+      donor:
+        description: Dominant donor profile or covered-site equivalence class identifier on this segment.
+        required: true
+        range: string
+
+  SegmentThetaEntry:
+    description: Two-attribute LinkML SimpleDict entry mapping a viral segment short name to its dominant donor simplex abundance.
+    attributes:
+      segment:
+        description: Viral genomic segment short name (e.g. PB2, PB1, PA, HA, NP, NA, MP, NS).
+        identifier: true
+        required: true
+        range: string
+      theta:
+        description: Dominant donor relative abundance on [0.0, 1.0] for this segment.
+        required: true
+        range: float
 
   SegmentConcordance:
     description: Joint 8-segment donor concordance and reassortment assessment for segmented viruses.
@@ -354,11 +476,15 @@ classes:
       dominant_donors_by_segment:
         description: Map from segment short name to dominant donor class identifier.
         required: false
-        range: string
+        multivalued: true
+        inlined: true
+        range: SegmentDonorEntry
       dominant_thetas_by_segment:
         description: Map from segment short name to dominant donor simplex abundance.
         required: false
-        range: float
+        multivalued: true
+        inlined: true
+        range: SegmentThetaEntry
       matched_compendium_genotype:
         required: false
         range: string
@@ -370,7 +496,7 @@ classes:
         range: string
 
   MixtureProvenance:
-    description: Provenance extending WorkflowProvenance with pinned barcode derivation and primer masking metadata.
+    description: Provenance extending WorkflowProvenance with pinned barcode derivation, MAPQ filtering, and primer masking metadata.
     attributes:
       workflow_trs_id:
         required: false
@@ -416,3 +542,7 @@ classes:
         description: Applied primer soft-masking policy (bed_adopted_intact, bed_adopted_pretrimmed, denovo_cliffs, none).
         required: true
         range: string
+      min_mapq:
+        description: Minimum BAM alignment mapping quality (MAPQ) filter applied during primary-read streaming (null in variant-table input mode).
+        required: false
+        range: integer

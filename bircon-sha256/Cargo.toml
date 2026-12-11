@@ -1,0 +1,8 @@
+[package]
+name = "bircon-sha256"
+version = "0.2.0"
+edition = "2021"
+description = "Deterministic zero-dependency FIPS 180-4 SHA-256 implementation shared across native and WASM targets"
+license = "AGPL-3.0-or-later"
+
+[dependencies]

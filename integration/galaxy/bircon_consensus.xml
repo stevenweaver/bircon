@@ -1,7 +1,7 @@
-<tool id="bircon_consensus" name="bircon consensus" version="0.1.0+galaxy0" profile="23.0">
+<tool id="bircon_consensus" name="bircon consensus" version="0.2.0+galaxy0" profile="23.0">
     <description>Soft-mask-respecting, mixture-aware viral consensus caller (replaces ivar_consensus)</description>
     <requirements>
-        <requirement type="package" version="0.1.0">bircon</requirement>
+        <requirement type="package" version="0.2.0">bircon</requirement>
     </requirements>
     <command detect_errors="exit_code"><![CDATA[
         bircon consensus
@@ -16,9 +16,15 @@
             #if $bed_dir:
                 --bed-dir '$bed_dir'
             #end if
-            #if not $auto_primers:
-                --no-auto-primers
+            #if $auto_primers:
+                --auto-primers true
+            #else:
+                --auto-primers false
             #end if
+            #if $no_consensus_indels:
+                --no-consensus-indels
+            #end if
+            --min-mapq $min_mapq
             --min-qual $min_qual
             --min-freq $min_freq
             --min-indel-freq $min_indel_freq
@@ -41,9 +47,11 @@
         <param name="mask_json" type="data" format="json" optional="true" label="Precomputed bircon primers report JSON"/>
         <param name="bed_dir" type="text" optional="true" label="Optional primer BED scheme directory"/>
         <param name="auto_primers" type="boolean" checked="true" label="Automatically detect and soft-mask primer cliffs when mask_json is absent"/>
+        <param name="no_consensus_indels" type="boolean" checked="false" label="Report consensus indels in JSON without applying length-changing indels to FASTA"/>
+        <param name="min_mapq" type="integer" value="20" min="0" max="255" label="Minimum alignment MAPQ"/>
         <param name="min_qual" type="integer" value="20" min="0" max="60" label="Minimum Phred base quality"/>
         <param name="min_freq" type="float" value="0.75" min="0.5" max="1.0" label="Consensus frequency threshold"/>
-        <param name="min_indel_freq" type="float" value="0.80" min="0.5" max="1.0" label="Consensus indel frequency threshold"/>
+        <param name="min_indel_freq" type="float" value="0.80" min="0.001" max="1.0" label="Consensus indel frequency threshold"/>
         <param name="min_depth" type="integer" value="5" min="1" label="Minimum unmasked depth before calling N"/>
     </inputs>
     <outputs>
@@ -61,6 +69,7 @@
             </output>
             <output name="consensus_report">
                 <assert_contents>
+                    <has_text text="&quot;schema_version&quot;: &quot;bircon-consensus/2&quot;"/>
                     <has_text text="&quot;length_invariant_verified&quot;: true"/>
                 </assert_contents>
             </output>
