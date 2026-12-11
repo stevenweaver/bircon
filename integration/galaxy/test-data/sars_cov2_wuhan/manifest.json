@@ -1,0 +1,51 @@
+{
+  "pathogen_name": "SARS-CoV-2",
+  "reference_name": "NC_045512.2",
+  "pack_version": "0.2.0",
+  "snapshot_date": "2026-01-01",
+  "ref_full_len": 120,
+  "coding_start": 7,
+  "coding_end": 114,
+  "is_segmented": false,
+  "forbid_intra_segment_recomb": false,
+  "landmarks": [
+    {
+      "short_name": "ORF1",
+      "start": 7,
+      "end": 114
+    }
+  ],
+  "coding_products": [
+    {
+      "name": "ORF1",
+      "contig": "NC_045512.2",
+      "is_primary_orf": true,
+      "exons": [
+        [
+          7,
+          114
+        ]
+      ]
+    }
+  ],
+  "basal_trunks": [
+    {
+      "name": "B",
+      "is_pure_basal": true,
+      "display_alias": "B",
+      "clonal_certified_label": "B"
+    },
+    {
+      "name": "BA.1",
+      "is_pure_basal": true,
+      "display_alias": "BA.1",
+      "clonal_certified_label": "BA.1"
+    },
+    {
+      "name": "BA.2",
+      "is_pure_basal": true,
+      "display_alias": "BA.2",
+      "clonal_certified_label": "BA.2"
+    }
+  ]
+}

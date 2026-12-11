@@ -82,15 +82,23 @@ fn main() -> Result<()> {
             let mut json_bytes = serde_json::to_vec_pretty(&sidecar)?;
             json_bytes.push(b'\n');
             if let Some(parent) = out_json.parent() {
-                fs::create_dir_all(parent)?;
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent)?;
+                }
             }
             fs::write(&out_json, &json_bytes)?;
             let file_sha = sha256_bytes(&json_bytes);
             if let Some(tsv_path) = out_tsv {
                 if let Some(parent) = tsv_path.parent() {
-                    fs::create_dir_all(parent)?;
+                    if !parent.as_os_str().is_empty() {
+                        fs::create_dir_all(parent)?;
+                    }
                 }
-                fs::write(&tsv_path, format_sidecar_tsv(&sidecar))?;
+                let mut tsv_txt = format_sidecar_tsv(&sidecar);
+                if !tsv_txt.ends_with('\n') {
+                    tsv_txt.push('\n');
+                }
+                fs::write(&tsv_path, tsv_txt)?;
             }
             println!(
                 "Built {} (mode={}, contigs={}, matrix_sha256={}, file_sha256={})",
@@ -157,7 +165,14 @@ fn main() -> Result<()> {
                 "node_id": node_id,
                 "alleles": alleles,
             });
-            fs::write(&out_json, serde_json::to_vec_pretty(&payload)?)?;
+            let mut walk_bytes = serde_json::to_vec_pretty(&payload)?;
+            walk_bytes.push(b'\n');
+            if let Some(parent) = out_json.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent)?;
+                }
+            }
+            fs::write(&out_json, &walk_bytes)?;
         }
     }
     Ok(())

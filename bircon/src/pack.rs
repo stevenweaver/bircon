@@ -1,16 +1,22 @@
 //! EGGMAN pack reader, BarcodeSidecar schema, genetic code translation (referencing `cawlign`),
-//! and spliced / ribosomal-frameshift exon-to-codon coordinate mapping:
+//! and declarative / spliced / ribosomal-frameshift exon-to-codon coordinate mapping:
+//!   - Declarative `manifest.json` `coding_products` (checked first for custom / UTR-inclusive frames)
 //!   - SARS-CoV-2 `NC_045512.2`: 28 products including the `nt 13,468` `-1` ribosomal frameshift
-//!     on `RdRp` (`13442..=13468` + `13468..=16236`) and `ORF1b` (`13468..=21552`)
-//!   - Influenza A `PP755589-PP755596`: 10 products across 8 segments including spliced `M2`
-//!     (`MP 1..=26` + `715..=979`, split codon 9 at `[25, 26, 715]`) and spliced `NS2`
-//!     (`NS 1..=30` + `503..=835`).
+//!     on `RdRp` (`13442..=13468` + `13468..=16236`) and `ORF1b` (`13468..=21555`)
+//!   - Influenza A `PP755589-PP755596`: 12 products across 8 segments including overlapping `PB1-F2`
+//!     (`PB1 95..=367`), `+1` frameshifted `PA-X` (`PA 1..=573` + `575..=760`), spliced `M2`
+//!     (`MP 1..=26` + `715..=982`, split codon 9 at `[25, 26, 715]`), and spliced `NS2`
+//!     (`NS 1..=30` + `503..=838`).
 
 use anyhow::{ bail, Context, Result };
 use serde::{ Deserialize, Serialize };
 use std::collections::{ BTreeMap, HashMap };
 use std::fs;
 use std::path::Path;
+
+fn default_true() -> bool {
+    true
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EggmanLandmark {
@@ -20,9 +26,19 @@ pub struct EggmanLandmark {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManifestCodingProduct {
+    pub name: String,
+    pub contig: String,
+    #[serde(default = "default_true")]
+    pub is_primary_orf: bool,
+    pub exons: Vec<(u32, u32)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EggmanManifest {
     pub pathogen_name: String,
-    pub reference_name: String,
+    #[serde(default)]
+    pub reference_name: Option<String>,
     pub pack_version: String,
     pub snapshot_date: String,
     pub ref_full_len: u32,
@@ -31,6 +47,8 @@ pub struct EggmanManifest {
     pub is_segmented: bool,
     pub forbid_intra_segment_recomb: bool,
     pub landmarks: Vec<EggmanLandmark>,
+    #[serde(default)]
+    pub coding_products: Vec<ManifestCodingProduct>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -101,8 +119,8 @@ pub struct CodingProduct {
     pub contig: String,
     pub is_primary_orf: bool,
     /// Ordered list of 1-based genomic coordinates `(pos1, pos2, pos3)` for each codon `1..=N_codons`
-    /// (may include terminal stop codon if present). Handles ribosomal frameshifts (shared base `13468`)
-    /// and spliced junction split codons (e.g. `M2` codon 9 `(25, 26, 715)`).
+    /// (may include terminal stop codon if present). Handles ribosomal frameshifts (shared base `13468`
+    /// or `+1` skipped base `574`) and spliced junction split codons (e.g. `M2` codon 9 `(25, 26, 715)`).
     pub codons: Vec<[u32; 3]>,
 }
 
@@ -123,18 +141,22 @@ pub struct LoadedPack {
     pub pos_to_codons: HashMap<(String, u32), Vec<CodonHit>>,
 }
 
-pub fn parse_fasta_map(text: &str) -> Result<BTreeMap<String, Vec<u8>>> {
-    let mut out = BTreeMap::new();
+/// Parse a FASTA string preserving original record order and rejecting empty records/inputs.
+pub fn parse_fasta_ordered(content: &str) -> Result<Vec<(String, Vec<u8>)>> {
+    let mut out = Vec::new();
     let mut cur_name: Option<String> = None;
     let mut cur_seq: Vec<u8> = Vec::new();
-    for raw in text.lines() {
+    for raw in content.lines() {
         let line = raw.trim();
         if line.is_empty() {
             continue;
         }
         if let Some(rest) = line.strip_prefix('>') {
             if let Some(name) = cur_name.take() {
-                out.insert(name, std::mem::take(&mut cur_seq));
+                if cur_seq.is_empty() {
+                    bail!("Empty FASTA sequence for record '{}'", name);
+                }
+                out.push((name, std::mem::take(&mut cur_seq)));
             }
             let id = rest
                 .split('|')
@@ -143,9 +165,13 @@ pub fn parse_fasta_map(text: &str) -> Result<BTreeMap<String, Vec<u8>>> {
                 .split_whitespace()
                 .next()
                 .unwrap_or(rest)
+                .trim()
                 .to_string();
+            if id.is_empty() {
+                bail!("Empty FASTA record header");
+            }
             cur_name = Some(id);
-        } else {
+        } else if cur_name.is_some() {
             for b in line.bytes() {
                 if !b.is_ascii_whitespace() {
                     cur_seq.push(b.to_ascii_uppercase());
@@ -154,13 +180,46 @@ pub fn parse_fasta_map(text: &str) -> Result<BTreeMap<String, Vec<u8>>> {
         }
     }
     if let Some(name) = cur_name {
-        out.insert(name, cur_seq);
+        if cur_seq.is_empty() {
+            bail!("Empty FASTA sequence for record '{}'", name);
+        }
+        out.push((name, cur_seq));
     }
     if out.is_empty() {
         bail!("Empty FASTA input");
     }
     Ok(out)
 }
+
+pub fn parse_fasta_map(text: &str) -> Result<BTreeMap<String, Vec<u8>>> {
+    let ordered = parse_fasta_ordered(text)?;
+    let mut out = BTreeMap::new();
+    for (name, seq) in ordered {
+        out.insert(name, seq);
+    }
+    Ok(out)
+}
+
+#[inline]
+fn is_wuhan_alias(tok: &str) -> bool {
+    matches!(
+        tok,
+        "Wuhan-Hu-1" | "NC_045512.2" | "NC_045512" | "MN908947.3" | "MN908947"
+    ) || tok.starts_with("NC_045512.")
+        || tok.starts_with("MN908947.")
+}
+
+/// Bidirectional H5N1 segment <-> GenBank `PP755589[.1]..PP755596[.1]` lookup table.
+const FLU_H5N1_SEGMENT_ALIASES: &[(&str, &str, &str)] = &[
+    ("HA", "PP755589", "PP755589.1"),
+    ("MP", "PP755590", "PP755590.1"),
+    ("NA", "PP755591", "PP755591.1"),
+    ("NP", "PP755592", "PP755592.1"),
+    ("NS", "PP755593", "PP755593.1"),
+    ("PA", "PP755594", "PP755594.1"),
+    ("PB1", "PP755595", "PP755595.1"),
+    ("PB2", "PP755596", "PP755596.1"),
+];
 
 fn exons_to_codons(exons: &[(u32, u32)]) -> Vec<[u32; 3]> {
     let mut coords = Vec::new();
@@ -169,10 +228,46 @@ fn exons_to_codons(exons: &[(u32, u32)]) -> Vec<[u32; 3]> {
             coords.push(p);
         }
     }
-    coords
-        .chunks_exact(3)
-        .map(|c| [c[0], c[1], c[2]])
-        .collect()
+    coords.as_chunks::<3>().0.to_vec()
+}
+
+fn validate_and_build_codons(
+    product_name: &str,
+    contig_name: &str,
+    contig_len: u32,
+    exons: &[(u32, u32)],
+    require_multiple_of_3: bool,
+) -> Result<Vec<[u32; 3]>> {
+    if exons.is_empty() {
+        bail!(
+            "Coding product '{}' on contig '{}' has empty exons list",
+            product_name,
+            contig_name
+        );
+    }
+    let mut total_exon_nt = 0u64;
+    for &(s, e) in exons {
+        if s == 0 || s > e || e > contig_len {
+            bail!(
+                "Coding product '{}' exon {}..={} out of bounds for contig '{}' (length {} nt)",
+                product_name,
+                s,
+                e,
+                contig_name,
+                contig_len
+            );
+        }
+        total_exon_nt += (e - s + 1) as u64;
+    }
+    if require_multiple_of_3 && (total_exon_nt == 0 || !total_exon_nt.is_multiple_of(3)) {
+        bail!(
+            "Coding product '{}' on contig '{}' has total exon length {} nt, which is not divisible by 3",
+            product_name,
+            contig_name,
+            total_exon_nt
+        );
+    }
+    Ok(exons_to_codons(exons))
 }
 
 pub fn load_pack_and_ref(pack_dir: &Path, ref_fasta: Option<&Path>) -> Result<LoadedPack> {
@@ -189,33 +284,106 @@ pub fn load_pack_and_ref(pack_dir: &Path, ref_fasta: Option<&Path>) -> Result<Lo
         parse_fasta_map(&fs::read_to_string(rf)?)?
     } else {
         let prof_text = fs::read_to_string(pack_dir.join("profiles.fasta"))?;
-        let prof_map = parse_fasta_map(&prof_text)?;
-        let first_seq = prof_map
-            .values()
-            .next()
-            .ok_or_else(|| anyhow::anyhow!("No profiles in profiles.fasta"))?;
+        let prof_ordered = parse_fasta_ordered(&prof_text)?;
+        let raw_ref_name = manifest
+            .reference_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let selected_seq = raw_ref_name
+            .and_then(|rn| {
+                prof_ordered
+                    .iter()
+                    .find(|(name, _)| name == rn)
+                    .map(|(_, seq)| seq)
+            })
+            .unwrap_or(&prof_ordered[0].1);
+
         if !manifest.is_segmented {
-            BTreeMap::from([("NC_045512.2".to_string(), first_seq.clone())])
+            let contig_key = match raw_ref_name {
+                Some(rn) if is_wuhan_alias(rn) => "NC_045512.2".to_string(),
+                Some(rn) => rn.to_string(),
+                None if manifest.ref_full_len == 29903 || is_wuhan_alias(&prof_ordered[0].0) => {
+                    "NC_045512.2".to_string()
+                }
+                None => prof_ordered[0].0.clone(),
+            };
+            BTreeMap::from([(contig_key, selected_seq.clone())])
         } else {
+            if manifest.landmarks.is_empty() {
+                bail!("Segmented pack '{}' has no landmarks in manifest.json", pack_name);
+            }
             let mut m = BTreeMap::new();
             for lm in &manifest.landmarks {
+                if lm.start == 0 || lm.start > lm.end || (lm.end as usize) > selected_seq.len() {
+                    bail!(
+                        "Landmark '{}' coordinates {}..={} out of bounds for profile length {} in pack '{}'",
+                        lm.short_name,
+                        lm.start,
+                        lm.end,
+                        selected_seq.len(),
+                        pack_name
+                    );
+                }
                 let s0 = (lm.start - 1) as usize;
                 let e0 = lm.end as usize;
-                m.insert(lm.short_name.clone(), first_seq[s0..e0].to_vec());
+                m.insert(lm.short_name.clone(), selected_seq[s0..e0].to_vec());
             }
             m
         }
     };
 
     let mut products = Vec::new();
-    if !manifest.is_segmented && manifest.ref_full_len == 29903 {
+    if !manifest.coding_products.is_empty() {
+        // Declarative `coding_products` checked BEFORE built-in 29903 / 13136 CDS tables!
+        for cp in &manifest.coding_products {
+            let contig = canonical_contig_alias(&cp.contig, &ref_seqs);
+            let Some(cseq) = ref_seqs.get(&contig) else {
+                bail!(
+                    "Declarative coding product '{}' references unknown contig '{}' (resolved '{}')",
+                    cp.name,
+                    cp.contig,
+                    contig
+                );
+            };
+            let codons = validate_and_build_codons(
+                &cp.name,
+                &contig,
+                cseq.len() as u32,
+                &cp.exons,
+                true,
+            )?;
+            products.push(CodingProduct {
+                name: cp.name.clone(),
+                contig,
+                is_primary_orf: cp.is_primary_orf,
+                codons,
+            });
+        }
+    } else if !manifest.is_segmented && manifest.ref_full_len == 29903 {
         // SARS-CoV-2 NC_045512.2 exact coding products including the nt 13,468 -1 ribosomal frameshift!
-        let contig = ref_seqs
-            .keys()
-            .next()
-            .cloned()
-            .unwrap_or_else(|| "NC_045512.2".to_string());
-        let sc2_defs: &[(&str, bool, &[(u32, u32)])] = &[
+        let cand_contig = canonical_contig_alias("NC_045512.2", &ref_seqs);
+        let contig = if ref_seqs.contains_key(&cand_contig) {
+            cand_contig
+        } else if ref_seqs.len() == 1 {
+            ref_seqs.keys().next().unwrap().clone()
+        } else {
+            bail!(
+                "Could not resolve SARS-CoV-2 reference contig in pack '{}' (contigs: {:?})",
+                pack_name,
+                ref_seqs.keys().collect::<Vec<_>>()
+            );
+        };
+        let clen = ref_seqs[&contig].len() as u32;
+        if clen != 29903 {
+            bail!(
+                "Reference contig '{}' has length {} nt, expected 29903-nt Wuhan-Hu-1 CDS frame (UTR/length mismatch; define `coding_products` in manifest.json for custom coordinates)",
+                contig,
+                clen
+            );
+        }
+        type Sc2ProductDef<'a> = (&'a str, bool, &'a [(u32, u32)]);
+        let sc2_defs: &[Sc2ProductDef<'_>] = &[
             ("leader", false, &[(266, 805)]),
             ("nsp2", false, &[(806, 2719)]),
             ("nsp3", false, &[(2720, 8554)]),
@@ -248,19 +416,84 @@ pub fn load_pack_and_ref(pack_dir: &Path, ref_fasta: Option<&Path>) -> Result<Lo
             ("ORF10", true, &[(29558, 29674)]),
         ];
         for &(pname, primary, exons) in sc2_defs {
+            let codons = validate_and_build_codons(pname, &contig, clen, exons, true)?;
             products.push(CodingProduct {
                 name: pname.to_string(),
                 contig: contig.clone(),
                 is_primary_orf: primary,
-                codons: exons_to_codons(exons),
+                codons,
             });
         }
     } else if manifest.is_segmented && manifest.ref_full_len == 13136 {
-        // Influenza A 8-segment coding pack including spliced M2 (split codon 9) and spliced NS2!
-        let flu_defs: &[(&str, &str, bool, &[(u32, u32)])] = &[
+        // Verify segment reference lengths match CDS-trimmed lengths (`lm.end - lm.start + 1`)!
+        let expected_flu_cds: &[(&str, u32)] = &[
+            ("PB2", 2280),
+            ("PB1", 2274),
+            ("PA", 2151),
+            ("HA", 1704),
+            ("NP", 1497),
+            ("NA", 1410),
+            ("MP", 982),
+            ("NS", 838),
+        ];
+        for lm in &manifest.landmarks {
+            if lm.start == 0 || lm.start > lm.end {
+                bail!(
+                    "Invalid landmark '{}' coordinates {}..={}",
+                    lm.short_name,
+                    lm.start,
+                    lm.end
+                );
+            }
+            let expected_len = lm.end - lm.start + 1;
+            let resolved = canonical_contig_alias(&lm.short_name, &ref_seqs);
+            let Some(cseq) = ref_seqs.get(&resolved) else {
+                bail!(
+                    "Reference FASTA missing Influenza segment '{}' for pack '{}'",
+                    lm.short_name,
+                    pack_name
+                );
+            };
+            if (cseq.len() as u32) != expected_len {
+                bail!(
+                    "Reference segment '{}' (contig '{}') has length {} nt, expected CDS length {} nt (UTR mismatch; provide `coding_products` in manifest.json for UTR-inclusive references)",
+                    lm.short_name,
+                    resolved,
+                    cseq.len(),
+                    expected_len
+                );
+            }
+        }
+        for &(seg_name, expected_len) in expected_flu_cds {
+            let resolved = canonical_contig_alias(seg_name, &ref_seqs);
+            let Some(cseq) = ref_seqs.get(&resolved) else {
+                bail!(
+                    "Reference FASTA missing Influenza segment '{}' for 13136-nt CDS pack '{}'",
+                    seg_name,
+                    pack_name
+                );
+            };
+            if (cseq.len() as u32) != expected_len {
+                bail!(
+                    "Reference segment '{}' (contig '{}') has length {} nt, expected CDS length {} nt (UTR mismatch; provide `coding_products` in manifest.json for UTR-inclusive references)",
+                    seg_name,
+                    resolved,
+                    cseq.len(),
+                    expected_len
+                );
+            }
+        }
+
+        // Influenza A 8-segment coding pack (12 products including PB1-F2, +1 frameshifted PA-X, spliced M2, and spliced NS2)
+        type FluProductDef<'a> = (&'a str, &'a str, bool, &'a [(u32, u32)]);
+        let flu_defs: &[FluProductDef<'_>] = &[
             ("PB2", "PB2", true, &[(1, 2280)]),
             ("PB1", "PB1", true, &[(1, 2274)]),
+            // PB1-F2: overlapping +1 reading frame on PB1 (95..=367 -> 90 aa + stop 365..=367)
+            ("PB1-F2", "PB1", false, &[(95, 367)]),
             ("PA", "PA", true, &[(1, 2151)]),
+            // PA-X: +1 programmed ribosomal frameshift skipping C574 on PA (1..=573 + 575..=760 -> 252 aa + stop 758..=760)
+            ("PA-X", "PA", false, &[(1, 573), (575, 760)]),
             ("HA", "HA", true, &[(1, 1704)]),
             ("NP", "NP", true, &[(1, 1497)]),
             ("NA", "NA", true, &[(1, 1410)]),
@@ -272,31 +505,67 @@ pub fn load_pack_and_ref(pack_dir: &Path, ref_fasta: Option<&Path>) -> Result<Lo
             ("NS2", "NS", true, &[(1, 30), (503, 838)]),
         ];
         for &(pname, seg, primary, exons) in flu_defs {
+            let contig = canonical_contig_alias(seg, &ref_seqs);
+            let clen = ref_seqs[&contig].len() as u32;
+            let codons = validate_and_build_codons(pname, &contig, clen, exons, true)?;
             products.push(CodingProduct {
                 name: pname.to_string(),
-                contig: seg.to_string(),
+                contig,
                 is_primary_orf: primary,
-                codons: exons_to_codons(exons),
+                codons,
             });
         }
     } else {
         // Generic pack landmarks
         for lm in &manifest.landmarks {
+            if lm.start == 0 || lm.start > lm.end {
+                bail!(
+                    "Invalid landmark '{}' coordinates {}..={} in pack '{}'",
+                    lm.short_name,
+                    lm.start,
+                    lm.end,
+                    pack_name
+                );
+            }
             let cname = if manifest.is_segmented {
-                lm.short_name.clone()
+                canonical_contig_alias(&lm.short_name, &ref_seqs)
             } else {
-                ref_seqs.keys().next().cloned().unwrap_or_else(|| lm.short_name.clone())
+                ref_seqs
+                    .keys()
+                    .next()
+                    .cloned()
+                    .unwrap_or_else(|| lm.short_name.clone())
             };
+            let Some(cseq) = ref_seqs.get(&cname) else {
+                bail!(
+                    "Reference FASTA missing contig '{}' for landmark '{}' in pack '{}'",
+                    cname,
+                    lm.short_name,
+                    pack_name
+                );
+            };
+            let clen = cseq.len() as u32;
             let (s, e) = if manifest.is_segmented {
-                (1, lm.end - lm.start + 1)
+                let expected_len = lm.end - lm.start + 1;
+                if clen != expected_len {
+                    bail!(
+                        "Reference contig '{}' for landmark '{}' has length {} nt, expected {} nt (UTR/length mismatch; define `coding_products` in manifest.json)",
+                        cname,
+                        lm.short_name,
+                        clen,
+                        expected_len
+                    );
+                }
+                (1, expected_len)
             } else {
                 (lm.start, lm.end)
             };
+            let codons = validate_and_build_codons(&lm.short_name, &cname, clen, &[(s, e)], false)?;
             products.push(CodingProduct {
                 name: lm.short_name.clone(),
                 contig: cname,
                 is_primary_orf: true,
-                codons: exons_to_codons(&[(s, e)]),
+                codons,
             });
         }
     }
@@ -328,7 +597,11 @@ pub fn load_pack_and_ref(pack_dir: &Path, ref_fasta: Option<&Path>) -> Result<Lo
 
 /// Standard genetic code translation (matching `cawlign` universal genetic code).
 pub fn translate_codon(c: [u8; 3]) -> char {
-    match &[c[0].to_ascii_uppercase(), c[1].to_ascii_uppercase(), c[2].to_ascii_uppercase()] {
+    match &[
+        c[0].to_ascii_uppercase(),
+        c[1].to_ascii_uppercase(),
+        c[2].to_ascii_uppercase(),
+    ] {
         b"TTT" | b"TTC" => 'F',
         b"TTA" | b"TTG" | b"CTT" | b"CTC" | b"CTA" | b"CTG" => 'L',
         b"ATT" | b"ATC" | b"ATA" => 'I',
@@ -376,25 +649,75 @@ pub fn iupac_from_mask(mask: u8) -> char {
     }
 }
 
-/// Canonicalize contig aliases (e.g. `MN908947.3` <-> `NC_045512.2` for Wuhan-Hu-1 SARS-CoV-2).
-pub fn canonical_contig_alias<'a>(name: &'a str, known_contigs: &BTreeMap<String, Vec<u8>>) -> String {
-    let trimmed = name.split('|').next().unwrap_or(name).trim();
-    if known_contigs.contains_key(trimmed) {
-        return trimmed.to_string();
+/// Canonicalize contig aliases across `|`-delimited tokens against an iterator of known contig names:
+/// - Wuhan-Hu-1 SARS-CoV-2 (`Wuhan-Hu-1`, `NC_045512[.2]`, `MN908947[.3]`)
+/// - Bidirectional Influenza A H5N1 (`PP755589[.1]..PP755596[.1]` <-> `HA..PB2`)
+pub fn canonical_contig_alias_names<'a, I>(raw: &str, known_names: I) -> String
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let known: Vec<&'a str> = known_names.into_iter().collect();
+    let raw_trimmed = raw.trim();
+    if known.contains(&raw_trimmed) {
+        return raw_trimmed.to_string();
     }
-    if matches!(trimmed, "MN908947.3" | "MN908947" | "NC_045512.2" | "NC_045512" | "Wuhan-Hu-1") {
-        for k in known_contigs.keys() {
-            if k.starts_with("NC_045512") || k.starts_with("MN908947") {
-                return k.clone();
+
+    let tokens: Vec<&str> = raw_trimmed
+        .split('|')
+        .map(|t| t.split_whitespace().next().unwrap_or(t).trim())
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    for &tok in &tokens {
+        if known.contains(&tok) {
+            return tok.to_string();
+        }
+    }
+
+    for &tok in &tokens {
+        if is_wuhan_alias(tok) {
+            for &k in &known {
+                if is_wuhan_alias(k) {
+                    return k.to_string();
+                }
+            }
+        }
+        for &(seg, acc, acc_v1) in FLU_H5N1_SEGMENT_ALIASES {
+            if tok == seg || tok == acc || tok == acc_v1 {
+                for &k in &known {
+                    if k == seg || k == acc || k == acc_v1 {
+                        return k.to_string();
+                    }
+                }
             }
         }
     }
-    trimmed.to_string()
+
+    tokens.first().copied().unwrap_or(raw_trimmed).to_string()
+}
+
+/// Canonicalize contig aliases against a `BTreeMap` of known reference sequences.
+pub fn canonical_contig_alias(raw: &str, known_contigs: &BTreeMap<String, Vec<u8>>) -> String {
+    canonical_contig_alias_names(raw, known_contigs.keys().map(String::as_str))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{ AtomicUsize, Ordering };
+
+    static PACK_TMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    fn make_temp_pack_dir() -> std::path::PathBuf {
+        let id = PACK_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "bircon_pack_unit_{}_{}",
+            std::process::id(),
+            id
+        ));
+        fs::create_dir_all(&dir).expect("create temp pack dir");
+        dir
+    }
 
     #[test]
     fn test_frameshift_and_spliced_codons() {
@@ -409,5 +732,346 @@ mod tests {
         assert_eq!(m2.len(), 98); // 97 aa + stop
         assert_eq!(m2[8], [25, 26, 715]);
         assert_eq!(m2[9], [716, 717, 718]);
+    }
+
+    #[test]
+    fn test_declarative_coding_products_utr_flu() {
+        let dir = make_temp_pack_dir();
+        let flu_segs: &[(&str, u32)] = &[
+            ("PB2", 2280),
+            ("PB1", 2274),
+            ("PA", 2151),
+            ("HA", 1704),
+            ("NP", 1497),
+            ("NA", 1410),
+            ("MP", 982),
+            ("NS", 838),
+        ];
+        let mut landmarks = Vec::new();
+        let mut cur = 1u32;
+        for &(s, len) in flu_segs {
+            landmarks.push(serde_json::json!({
+                "short_name": s,
+                "start": cur,
+                "end": cur + len - 1,
+            }));
+            cur += len;
+        }
+        assert_eq!(cur - 1, 13136);
+
+        // Write 13,136-nt concatenated profile without coding_products first:
+        let prof_fa = format!(">EA1\n{}\n", "A".repeat(13136));
+        fs::write(dir.join("profiles.fasta"), &prof_fa).unwrap();
+
+        // Build UTR-inclusive --ref-fasta (+20 nt 5' UTR and +25 nt 3' UTR on every segment):
+        let mut utr_fa = String::new();
+        for &(s, len) in flu_segs {
+            utr_fa.push_str(&format!(">{}\n{}\n", s, "A".repeat((len + 45) as usize)));
+        }
+        let utr_ref_path = dir.join("utr_ref.fasta");
+        fs::write(&utr_ref_path, &utr_fa).unwrap();
+
+        let manifest_no_cp = serde_json::json!({
+            "pathogen_name": "Influenza A",
+            "reference_name": "FluA-2.3.4.4b-8seg",
+            "pack_version": "test",
+            "snapshot_date": "2026-11-16",
+            "ref_full_len": 13136,
+            "coding_start": 1,
+            "coding_end": 13136,
+            "is_segmented": true,
+            "forbid_intra_segment_recomb": true,
+            "landmarks": landmarks,
+        });
+        fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_vec(&manifest_no_cp).unwrap(),
+        )
+        .unwrap();
+
+        // Passing UTR-inclusive --ref-fasta without declarative `coding_products` MUST bail on length mismatch!
+        assert!(
+            load_pack_and_ref(&dir, Some(&utr_ref_path)).is_err(),
+            "UTR-inclusive --ref-fasta without coding_products must fail closed"
+        );
+
+        // Now add declarative `coding_products` shifted by +20 nt 5' UTR (and referencing PP755589.1 / PP755590.1 aliases):
+        let manifest_with_cp = serde_json::json!({
+            "pathogen_name": "Influenza A",
+            "reference_name": "FluA-2.3.4.4b-8seg",
+            "pack_version": "test",
+            "snapshot_date": "2026-11-16",
+            "ref_full_len": 13136,
+            "coding_start": 1,
+            "coding_end": 13136,
+            "is_segmented": true,
+            "forbid_intra_segment_recomb": true,
+            "landmarks": landmarks,
+            "coding_products": [
+                {
+                    "name": "HA",
+                    "contig": "PP755589.1",
+                    "is_primary_orf": true,
+                    "exons": [[21, 1724]]
+                },
+                {
+                    "name": "M2",
+                    "contig": "PP755590.1",
+                    "is_primary_orf": true,
+                    "exons": [[21, 46], [735, 1002]]
+                }
+            ]
+        });
+        fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_vec(&manifest_with_cp).unwrap(),
+        )
+        .unwrap();
+
+        let loaded = load_pack_and_ref(&dir, Some(&utr_ref_path)).expect("declarative UTR pack");
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(loaded.products.len(), 2);
+        assert_eq!(loaded.products[0].name, "HA");
+        assert_eq!(loaded.products[0].contig, "HA");
+        assert_eq!(loaded.products[0].codons[0], [21, 22, 23]);
+        assert_eq!(loaded.products[1].name, "M2");
+        assert_eq!(loaded.products[1].contig, "MP");
+        assert_eq!(loaded.products[1].codons[8], [45, 46, 735]);
+    }
+
+    #[test]
+    fn test_exon_out_of_bounds_returns_err() {
+        // 1. Empty FASTA sequence rejected:
+        assert!(parse_fasta_ordered(">empty\n").is_err());
+        assert!(parse_fasta_ordered(">empty1\n>ok\nACGT\n").is_err());
+        assert!(parse_fasta_ordered("").is_err());
+
+        // 2. Exon bounds & % 3 == 0 checks:
+        assert!(validate_and_build_codons("P", "C", 100, &[], true).is_err());
+        assert!(validate_and_build_codons("P", "C", 100, &[(0, 3)], true).is_err());
+        assert!(validate_and_build_codons("P", "C", 100, &[(10, 8)], true).is_err());
+        assert!(validate_and_build_codons("P", "C", 100, &[(1, 102)], true).is_err());
+        assert!(validate_and_build_codons("P", "C", 100, &[(1, 10)], true).is_err()); // 10 % 3 != 0
+
+        // 3. Out-of-bounds landmark in manifest returns Err instead of panicking:
+        let dir = make_temp_pack_dir();
+        fs::write(dir.join("profiles.fasta"), ">EA1\nACGTACGTACGT\n").unwrap();
+        let bad_lm_manifest = serde_json::json!({
+            "pathogen_name": "TestSeg",
+            "pack_version": "0.2.0",
+            "snapshot_date": "2026-11-16",
+            "ref_full_len": 12,
+            "coding_start": 1,
+            "coding_end": 12,
+            "is_segmented": true,
+            "forbid_intra_segment_recomb": true,
+            "landmarks": [{ "short_name": "SEG1", "start": 1, "end": 50 }]
+        });
+        fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_vec(&bad_lm_manifest).unwrap(),
+        )
+        .unwrap();
+        assert!(load_pack_and_ref(&dir, None).is_err());
+
+        // 4. Out-of-bounds declarative `coding_products` exon returns Err:
+        let bad_cp_manifest = serde_json::json!({
+            "pathogen_name": "TestMono",
+            "reference_name": "Wuhan-Hu-1",
+            "pack_version": "0.2.0",
+            "snapshot_date": "2026-11-16",
+            "ref_full_len": 12,
+            "coding_start": 1,
+            "coding_end": 12,
+            "is_segmented": false,
+            "forbid_intra_segment_recomb": false,
+            "landmarks": [],
+            "coding_products": [{ "name": "ORF", "contig": "NC_045512.2", "exons": [[1, 15]] }]
+        });
+        fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_vec(&bad_cp_manifest).unwrap(),
+        )
+        .unwrap();
+        assert!(load_pack_and_ref(&dir, None).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_pb1_f2_and_pa_x_translations() {
+        let dir = make_temp_pack_dir();
+        let flu_segs: &[(&str, usize)] = &[
+            ("PB2", 2280),
+            ("PB1", 2274),
+            ("PA", 2151),
+            ("HA", 1704),
+            ("NP", 1497),
+            ("NA", 1410),
+            ("MP", 982),
+            ("NS", 838),
+        ];
+
+        let mut pb1_seq = vec![b'G'; 2274];
+        // PB1-F2 spans 1-based 95..=367 (91 codons: ATG, GAA, ..., TGA at 365..=367)
+        pb1_seq[94..97].copy_from_slice(b"ATG");
+        pb1_seq[97..100].copy_from_slice(b"GAA");
+        pb1_seq[364..367].copy_from_slice(b"TGA");
+
+        let mut pa_seq = vec![b'G'; 2151];
+        // PA-X spans 1-based 1..=573 (191 codons) + 575..=760 (62 codons) = 253 codons (252 aa + stop)
+        pa_seq[0..3].copy_from_slice(b"ATG");
+        pa_seq[570..573].copy_from_slice(b"TTT"); // codon 191 -> 'F'
+        pa_seq[573] = b'C'; // slippery C574 skipped by +1 frameshift!
+        pa_seq[574..577].copy_from_slice(b"GTC"); // codon 192 -> 'V'
+        pa_seq[757..760].copy_from_slice(b"TGA"); // codon 253 -> '*'
+
+        let mut concat = Vec::with_capacity(13136);
+        let mut landmarks = Vec::new();
+        let mut cur = 1u32;
+        for &(name, len) in flu_segs {
+            landmarks.push(serde_json::json!({
+                "short_name": name,
+                "start": cur,
+                "end": cur + (len as u32) - 1,
+            }));
+            cur += len as u32;
+            match name {
+                "PB1" => concat.extend_from_slice(&pb1_seq),
+                "PA" => concat.extend_from_slice(&pa_seq),
+                _ => concat.extend(std::iter::repeat_n(b'A', len)),
+            }
+        }
+        fs::write(
+            dir.join("profiles.fasta"),
+            format!(">EA1\n{}\n", std::str::from_utf8(&concat).unwrap()),
+        )
+        .unwrap();
+        let manifest = serde_json::json!({
+            "pathogen_name": "Influenza A",
+            "reference_name": "FluA-2.3.4.4b-8seg",
+            "pack_version": "0.2.0",
+            "snapshot_date": "2026-11-16",
+            "ref_full_len": 13136,
+            "coding_start": 1,
+            "coding_end": 13136,
+            "is_segmented": true,
+            "forbid_intra_segment_recomb": true,
+            "landmarks": landmarks,
+        });
+        fs::write(dir.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+
+        let pack = load_pack_and_ref(&dir, None).expect("load 12-product H5N1 pack");
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(pack.products.len(), 12);
+
+        let pb1_f2 = pack
+            .products
+            .iter()
+            .find(|p| p.name == "PB1-F2")
+            .expect("PB1-F2 product");
+        assert_eq!(pb1_f2.contig, "PB1");
+        assert!(!pb1_f2.is_primary_orf);
+        assert_eq!(pb1_f2.codons.len(), 91); // 90 aa + stop
+        let pb1_ref = &pack.ref_seqs["PB1"];
+        let aa_f2: Vec<char> = pb1_f2
+            .codons
+            .iter()
+            .map(|t| {
+                translate_codon([
+                    pb1_ref[(t[0] - 1) as usize],
+                    pb1_ref[(t[1] - 1) as usize],
+                    pb1_ref[(t[2] - 1) as usize],
+                ])
+            })
+            .collect();
+        assert_eq!(aa_f2[0], 'M');
+        assert_eq!(aa_f2[1], 'E');
+        assert_eq!(aa_f2[90], '*');
+
+        let pa_x = pack
+            .products
+            .iter()
+            .find(|p| p.name == "PA-X")
+            .expect("PA-X product");
+        assert_eq!(pa_x.contig, "PA");
+        assert!(!pa_x.is_primary_orf);
+        assert_eq!(pa_x.codons.len(), 253); // 252 aa + stop
+        assert_eq!(pa_x.codons[190], [571, 572, 573]);
+        assert_eq!(pa_x.codons[191], [575, 576, 577]);
+        let pa_ref = &pack.ref_seqs["PA"];
+        let aa_pax: Vec<char> = pa_x
+            .codons
+            .iter()
+            .map(|t| {
+                translate_codon([
+                    pa_ref[(t[0] - 1) as usize],
+                    pa_ref[(t[1] - 1) as usize],
+                    pa_ref[(t[2] - 1) as usize],
+                ])
+            })
+            .collect();
+        assert_eq!(aa_pax[0], 'M');
+        assert_eq!(aa_pax[190], 'F');
+        assert_eq!(aa_pax[191], 'V');
+        assert_eq!(aa_pax[252], '*');
+    }
+
+    #[test]
+    fn test_ordered_reference_selection_and_wuhan_contig_key() {
+        let dir = make_temp_pack_dir();
+        // `SARS2_Wuhan` is first in file order, while `Bat_BM48` would sort first alphabetically in a BTreeMap!
+        let first_seq = "ATG".repeat(100);
+        let second_seq = "TTT".repeat(100);
+        let fasta = format!(">SARS2_Wuhan\n{}\n>Bat_BM48\n{}\n", first_seq, second_seq);
+        fs::write(dir.join("profiles.fasta"), &fasta).unwrap();
+
+        let manifest = serde_json::json!({
+            "pathogen_name": "Sarbecovirus",
+            "reference_name": "Wuhan-Hu-1",
+            "pack_version": "0.2.0",
+            "snapshot_date": "2026-11-16",
+            "ref_full_len": 300,
+            "coding_start": 1,
+            "coding_end": 300,
+            "is_segmented": false,
+            "forbid_intra_segment_recomb": false,
+            "landmarks": [{ "short_name": "ORF1", "start": 1, "end": 300 }]
+        });
+        fs::write(dir.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+
+        let pack = load_pack_and_ref(&dir, None).expect("ordered profile load");
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(
+            pack.ref_seqs.contains_key("NC_045512.2"),
+            "Wuhan-Hu-1 reference_name must normalize to NC_045512.2"
+        );
+        assert_eq!(
+            pack.ref_seqs["NC_045512.2"],
+            first_seq.as_bytes(),
+            "first FASTA record in file order must be selected over lexicographically earlier profile"
+        );
+
+        // Bidirectional multi-token contig aliasing checks:
+        let flu_names = ["HA", "MP", "NA", "NP", "NS", "PA", "PB1", "PB2"];
+        assert_eq!(
+            canonical_contig_alias_names("gb|PP755589.1|H5N1", flu_names),
+            "HA"
+        );
+        assert_eq!(canonical_contig_alias_names("PP755595", flu_names), "PB1");
+        assert_eq!(canonical_contig_alias_names("PP755596.1", flu_names), "PB2");
+
+        let acc_names = ["PP755589.1", "PP755594.1", "PP755595.1"];
+        assert_eq!(canonical_contig_alias_names("HA", acc_names), "PP755589.1");
+        assert_eq!(
+            canonical_contig_alias_names("seg|PA|flu", acc_names),
+            "PP755594.1"
+        );
+        assert_eq!(
+            canonical_contig_alias_names("gi|123|ref|MN908947.3|", ["NC_045512.2"]),
+            "NC_045512.2"
+        );
     }
 }

@@ -3,4 +3,5 @@ resolver = "2"
 members = [
     "bircon",
     "bircon-barcodes",
+    "bircon-sha256",
 ]

@@ -1,0 +1,39 @@
+{
+  "schema_version": "bircon-consensus/2",
+  "profile_pack": "sars_cov2_wuhan",
+  "pack_version": "0.2.0",
+  "snapshot_date": "2026-01-01",
+  "primer_scheme_inferred": "none",
+  "mask_policy": "none",
+  "min_mapq": 20,
+  "min_qual": 20,
+  "min_freq": 0.75,
+  "min_indel_freq": 0.8,
+  "min_depth": 5,
+  "no_consensus_indels": false,
+  "is_sample_mixture": false,
+  "mixture_gate_reason": "clonal_isolate (0 intermediate-AF coding sites across 0 regions)",
+  "n_intermediate_af_coding_sites": 0,
+  "n_landmarks_with_intermediate_af": 0,
+  "n_primer_drag_rescued_sites": 0,
+  "n_contigs_expected": 1,
+  "contigs_missing": [],
+  "contigs_insufficient_depth": [],
+  "contigs": [
+    {
+      "contig": "NC_045512.2",
+      "ref_length": 120,
+      "expected_assembled_length": 120,
+      "assembled_length": 120,
+      "length_invariant_verified": true,
+      "non_n_bases": 120,
+      "n_bases": 0,
+      "iupac_ambig_bases": 0,
+      "coverage_ge_min_depth": 1.0
+    }
+  ],
+  "ambiguities": [],
+  "indels_applied": [],
+  "sub_consensus_deletions": [],
+  "primer_rescues": []
+}

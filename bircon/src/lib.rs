@@ -5,8 +5,9 @@ pub mod demix;
 pub mod pack;
 pub mod phasing;
 pub mod primers;
-pub mod sha256;
+pub use bircon_sha256 as sha256;
 pub mod stats;
+pub mod wasm;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod bam;
@@ -14,6 +15,3 @@ pub mod bam;
 pub mod call;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod consensus;
-
-#[cfg(target_arch = "wasm32")]
-pub mod wasm;

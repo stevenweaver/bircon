@@ -1,0 +1,157 @@
+{
+  "schema_version": "bircon-barcode-sidecar/1",
+  "derivation_mode": "eggman_coarse",
+  "pathogen_name": "SARS-CoV-2",
+  "is_segmented": false,
+  "forbid_intra_segment_recomb": false,
+  "provenance": {
+    "profile_pack": "sars_cov2_wuhan",
+    "pack_version": "0.2.0",
+    "snapshot_date": "2026-01-01",
+    "designation_release": null,
+    "usher_tree_date": null,
+    "input_sha256": {
+      "manifest.json": "e8e0838cb13a5c81727ee0b64b62af71375b1a487351b5ce541b270f8c0f94df",
+      "profiles.fasta": "7209690c97ed1900baf0163a4a9a2e8f5f8c8235457a09c8fb5bd3acd46268ec"
+    },
+    "matrix_sha256": "f60234bba380ebd481829e1c143d432d17217256dfa38ab138d2c48982a19669"
+  },
+  "contigs": [
+    {
+      "contig": "NC_045512.2",
+      "length": 120,
+      "coding_start": 7,
+      "coding_end": 114,
+      "total_lineages_searched": 3,
+      "invariant_coding_sites": 96,
+      "lineages": [
+        {
+          "id": "B",
+          "category": "Parental_Trunk",
+          "eggman_crosswalk": "B",
+          "member_profiles": [
+            "B"
+          ],
+          "n_defining_alleles": 0
+        },
+        {
+          "id": "BA.1",
+          "category": "Parental_Trunk",
+          "eggman_crosswalk": "BA.1",
+          "member_profiles": [
+            "BA.1"
+          ],
+          "n_defining_alleles": 6
+        },
+        {
+          "id": "BA.2",
+          "category": "Parental_Trunk",
+          "eggman_crosswalk": "BA.2",
+          "member_profiles": [
+            "BA.2"
+          ],
+          "n_defining_alleles": 6
+        }
+      ],
+      "sites": [
+        {
+          "pos": 15,
+          "ref_base": "T",
+          "alt_base": "A",
+          "lineage_indices": [
+            1
+          ]
+        },
+        {
+          "pos": 21,
+          "ref_base": "T",
+          "alt_base": "C",
+          "lineage_indices": [
+            2
+          ]
+        },
+        {
+          "pos": 27,
+          "ref_base": "T",
+          "alt_base": "A",
+          "lineage_indices": [
+            1
+          ]
+        },
+        {
+          "pos": 33,
+          "ref_base": "T",
+          "alt_base": "C",
+          "lineage_indices": [
+            2
+          ]
+        },
+        {
+          "pos": 45,
+          "ref_base": "T",
+          "alt_base": "A",
+          "lineage_indices": [
+            1
+          ]
+        },
+        {
+          "pos": 51,
+          "ref_base": "T",
+          "alt_base": "C",
+          "lineage_indices": [
+            2
+          ]
+        },
+        {
+          "pos": 63,
+          "ref_base": "T",
+          "alt_base": "A",
+          "lineage_indices": [
+            1
+          ]
+        },
+        {
+          "pos": 69,
+          "ref_base": "T",
+          "alt_base": "C",
+          "lineage_indices": [
+            2
+          ]
+        },
+        {
+          "pos": 81,
+          "ref_base": "T",
+          "alt_base": "A",
+          "lineage_indices": [
+            1
+          ]
+        },
+        {
+          "pos": 87,
+          "ref_base": "T",
+          "alt_base": "C",
+          "lineage_indices": [
+            2
+          ]
+        },
+        {
+          "pos": 99,
+          "ref_base": "T",
+          "alt_base": "A",
+          "lineage_indices": [
+            1
+          ]
+        },
+        {
+          "pos": 105,
+          "ref_base": "T",
+          "alt_base": "C",
+          "lineage_indices": [
+            2
+          ]
+        }
+      ]
+    }
+  ],
+  "constellations": []
+}

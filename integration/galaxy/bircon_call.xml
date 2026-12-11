@@ -1,7 +1,7 @@
-<tool id="bircon_call" name="bircon call" version="0.1.0+galaxy0" profile="23.0">
+<tool id="bircon_call" name="bircon call" version="0.2.0+galaxy0" profile="23.0">
     <description>Paired-molecule deduplicated, soft-masked, MNM and codon-aware variant caller (replaces ivar_variants)</description>
     <requirements>
-        <requirement type="package" version="0.1.0">bircon</requirement>
+        <requirement type="package" version="0.2.0">bircon</requirement>
     </requirements>
     <command detect_errors="exit_code"><![CDATA[
         bircon call
@@ -16,9 +16,12 @@
             #if $bed_dir:
                 --bed-dir '$bed_dir'
             #end if
-            #if not $auto_primers:
-                --no-auto-primers
+            #if $auto_primers:
+                --auto-primers true
+            #else:
+                --auto-primers false
             #end if
+            --min-mapq $min_mapq
             --min-qual $min_qual
             --min-freq $min_freq
             --min-depth $min_depth
@@ -32,6 +35,7 @@
         <param name="mask_json" type="data" format="json" optional="true" label="Precomputed bircon primers report JSON"/>
         <param name="bed_dir" type="text" optional="true" label="Optional primer BED scheme directory"/>
         <param name="auto_primers" type="boolean" checked="true" label="Automatically detect and soft-mask primer cliffs when mask_json is absent"/>
+        <param name="min_mapq" type="integer" value="20" min="0" max="255" label="Minimum alignment MAPQ"/>
         <param name="min_qual" type="integer" value="20" min="0" max="60" label="Minimum Phred base quality"/>
         <param name="min_freq" type="float" value="0.03" min="0.001" max="1.0" label="Minimum variant allele frequency"/>
         <param name="min_depth" type="integer" value="10" min="1" label="Minimum unmasked fragment depth"/>
@@ -46,7 +50,12 @@
             <param name="pack_dir" value="sars_cov2_wuhan"/>
             <output name="output_variants_tabular">
                 <assert_contents>
-                    <has_text text="REGION&#009;POS&#009;END_POS&#009;TYPE"/>
+                    <has_text text="REGION&#009;POS&#009;END_POS&#009;POSITIONS&#009;VARIANT_TYPE&#009;REF&#009;ALT&#009;ALT_DP&#009;DP&#009;RAW_DP&#009;ALT_FREQ&#009;RAW_ALT_FREQ&#009;MEAN_QUAL&#009;EFF_QUAL&#009;MASKED_EXCLUDED&#009;ALT_FWD&#009;ALT_REV&#009;REF_FWD&#009;REF_REV&#009;STRAND_P&#009;BB_PVAL&#009;PRIMARY_AA&#009;ALL_CONSEQUENCES"/>
+                </assert_contents>
+            </output>
+            <output name="output_variants_json">
+                <assert_contents>
+                    <has_text text="&quot;schema_version&quot;: &quot;bircon-call/2&quot;"/>
                 </assert_contents>
             </output>
         </test>

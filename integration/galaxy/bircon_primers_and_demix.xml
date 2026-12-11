@@ -1,7 +1,7 @@
-<tool id="bircon_primers_and_demix" name="bircon primers + demix" version="0.1.0+galaxy0" profile="23.0">
+<tool id="bircon_primers_and_demix" name="bircon primers + demix" version="0.2.0+galaxy0" profile="23.0">
     <description>Empirical 5'-cliff primer detection and Beta-Binomial MDL deconvolution + cis/trans phasing</description>
     <requirements>
-        <requirement type="package" version="0.1.0">bircon</requirement>
+        <requirement type="package" version="0.2.0">bircon</requirement>
     </requirements>
     <command detect_errors="exit_code"><![CDATA[
         bircon primers
@@ -13,6 +13,7 @@
             #if $bed_dir:
                 --bed-dir '$bed_dir'
             #end if
+            --min-mapq $min_mapq
             --out-json '$primer_report'
         &&
         bircon demix
@@ -26,9 +27,22 @@
             #if $consensus_json:
                 --consensus-json '$consensus_json'
             #end if
+            #if $bed_dir:
+                --bed-dir '$bed_dir'
+            #end if
+            #if $mask_json:
+                --mask-json '$mask_json'
+            #elif $auto_primers:
+                --mask-json '$primer_report'
+            #end if
+            #if $auto_primers:
+                --auto-primers true
+            #else:
+                --auto-primers false
+            #end if
+            --min-mapq $min_mapq
             --max-support $max_support
             --min-abundance $min_abundance
-            --mask-json '$primer_report'
             --out-json '$mixture_result'
     ]]></command>
     <inputs>
@@ -37,7 +51,10 @@
         <param name="barcodes_json" type="data" format="json" label="Derived pack barcode sidecar JSON (bircon-barcodes)"/>
         <param name="ref_fasta" type="data" format="fasta" optional="true" label="Fixed mapping reference FASTA"/>
         <param name="consensus_json" type="data" format="json" optional="true" label="Optional bircon consensus JSON (gates mosaic calling when is_sample_mixture is true)"/>
+        <param name="mask_json" type="data" format="json" optional="true" label="Optional precomputed bircon primers report JSON override"/>
         <param name="bed_dir" type="text" optional="true" label="Optional primer BED scheme directory"/>
+        <param name="auto_primers" type="boolean" checked="true" label="Apply detected primer soft-mask report during deconvolution"/>
+        <param name="min_mapq" type="integer" value="20" min="0" max="255" label="Minimum alignment MAPQ"/>
         <param name="max_support" type="integer" value="8" min="1" max="16" label="Maximum stepwise lineage support size"/>
         <param name="min_abundance" type="float" value="0.01" min="0.001" max="0.5" label="Minimum reported lineage relative abundance"/>
     </inputs>
@@ -52,7 +69,7 @@
             <param name="barcodes_json" value="sars_cov2_wuhan.barcodes.json"/>
             <output name="mixture_result">
                 <assert_contents>
-                    <has_text text="&quot;schema_version&quot;: &quot;bircon-sample-mixture/1&quot;"/>
+                    <has_text text="&quot;schema_version&quot;: &quot;bircon-sample-mixture/2&quot;"/>
                 </assert_contents>
             </output>
         </test>

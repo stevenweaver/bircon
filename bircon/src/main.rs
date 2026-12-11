@@ -1,19 +1,20 @@
 #[cfg(not(target_arch = "wasm32"))]
 mod cli {
-    use anyhow::{ bail, Context, Result };
-    use clap::{ Parser, Subcommand };
+    use anyhow::{bail, Context, Result};
+    use clap::{ArgAction, Parser, Subcommand};
+    use std::collections::BTreeMap;
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
-    use bircon::call::{ call_variants_from_bam, format_call_tsv, CallParams };
-    use bircon::consensus::{ build_consensus_from_bam, ConsensusParams, ConsensusReport };
+    use bircon::call::{call_variants_from_bam, format_call_tsv, CallParams};
+    use bircon::consensus::{build_consensus_from_bam, ConsensusParams, ConsensusReport};
     use bircon::demix::{
         demix_from_bam, demix_from_observations, observations_from_variant_table_str, DemixParams,
         SampleMixtureResult,
     };
-    use bircon::pack::{ load_pack_and_ref, parse_fasta_map, BarcodeSidecar };
+    use bircon::pack::{load_pack_and_ref, parse_fasta_map, BarcodeSidecar};
     use bircon::phasing::CisTransVerdict;
-    use bircon::primers::{ analyze_bam_primers, PrimerDetectParams, PrimerReport };
+    use bircon::primers::{analyze_bam_primers, PrimerDetectParams, PrimerReport};
 
     #[derive(Parser, Debug)]
     #[command(
@@ -37,9 +38,11 @@ mod cli {
             ref_fasta: Option<PathBuf>,
             #[arg(long)]
             pack: Option<PathBuf>,
-            /// Optional directory of primer `.bed` files or single `.bed` file
+            /// Optional directory of primer `.bed` files or single `.bed` file (falls back to embedded schemes when omitted)
             #[arg(long)]
             bed_dir: Option<PathBuf>,
+            #[arg(long, default_value_t = 20)]
+            min_mapq: u8,
             #[arg(long, default_value_t = 15.0)]
             z_threshold: f64,
             #[arg(long, default_value_t = 0.10)]
@@ -59,16 +62,16 @@ mod cli {
             pack: PathBuf,
             #[arg(long)]
             ref_fasta: Option<PathBuf>,
-            /// Precomputed `bircon primers` JSON report; if omitted and `--auto-primers` is set, runs primer detection automatically
+            /// Precomputed `bircon primers` JSON report; if omitted and `--auto-primers true` is set, runs primer detection automatically
             #[arg(long)]
             mask_json: Option<PathBuf>,
             #[arg(long)]
             bed_dir: Option<PathBuf>,
-            #[arg(long, default_value_t = true)]
+            /// Enable or disable automatic primer cliff detection and soft-masking (`true` or `false`)
+            #[arg(long, default_value_t = true, action = ArgAction::Set)]
             auto_primers: bool,
-            /// Explicitly disable automatic primer cliff detection and soft-masking
-            #[arg(long, default_value_t = false)]
-            no_auto_primers: bool,
+            #[arg(long, default_value_t = 20)]
+            min_mapq: u8,
             #[arg(long, default_value_t = 20)]
             min_qual: u8,
             #[arg(long, default_value_t = 0.03)]
@@ -92,17 +95,20 @@ mod cli {
             mask_json: Option<PathBuf>,
             #[arg(long)]
             bed_dir: Option<PathBuf>,
-            #[arg(long, default_value_t = true)]
+            /// Enable or disable automatic primer cliff detection and soft-masking (`true` or `false`)
+            #[arg(long, default_value_t = true, action = ArgAction::Set)]
             auto_primers: bool,
-            /// Explicitly disable automatic primer cliff detection and soft-masking
-            #[arg(long, default_value_t = false)]
-            no_auto_primers: bool,
+            #[arg(long, default_value_t = 20)]
+            min_mapq: u8,
             #[arg(long, default_value_t = 20)]
             min_qual: u8,
             #[arg(long, default_value_t = 0.75)]
             min_freq: f64,
             #[arg(long, default_value_t = 0.80)]
             min_indel_freq: f64,
+            /// Do not apply indels to the emitted consensus FASTA (majority deletions still emit `'N'` and sub-consensus deletions are recorded)
+            #[arg(long, default_value_t = false)]
+            no_consensus_indels: bool,
             #[arg(long, default_value_t = 5)]
             min_depth: u32,
             #[arg(long)]
@@ -115,7 +121,7 @@ mod cli {
             #[arg(long, default_value = "sample")]
             run_id: String,
             /// Input BAM (enables integrated primer soft-masking, invariant-site rho estimation, and cis/trans fragment phasing)
-            #[arg(long)]
+            #[arg(long, conflicts_with = "variants")]
             bam: Option<PathBuf>,
             /// Alternative input: variant table (`.json` or `.tsv` from `bircon call`)
             #[arg(long)]
@@ -133,11 +139,11 @@ mod cli {
             consensus_json: Option<PathBuf>,
             #[arg(long)]
             bed_dir: Option<PathBuf>,
-            #[arg(long, default_value_t = true)]
+            /// Enable or disable automatic primer cliff detection and soft-masking (`true` or `false`)
+            #[arg(long, default_value_t = true, action = ArgAction::Set)]
             auto_primers: bool,
-            /// Explicitly disable automatic primer cliff detection and soft-masking
-            #[arg(long, default_value_t = false)]
-            no_auto_primers: bool,
+            #[arg(long, default_value_t = 20)]
+            min_mapq: u8,
             #[arg(long, default_value_t = 20)]
             min_qual: u8,
             #[arg(long, default_value_t = 10)]
@@ -170,12 +176,84 @@ mod cli {
         },
     }
 
+    pub(crate) fn validate_unit_interval_positive(flag: &str, val: f64) -> Result<()> {
+        if !(val.is_finite() && val > 0.0 && val <= 1.0) {
+            bail!(
+                "`{}` must be finite and in (0.0, 1.0] (got {})",
+                flag,
+                val
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_positive_f64(flag: &str, val: f64) -> Result<()> {
+        if !(val.is_finite() && val > 0.0) {
+            bail!("`{}` must be finite and > 0.0 (got {})", flag, val);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_positive_u32(flag: &str, val: u32) -> Result<()> {
+        if val == 0 {
+            bail!("`{}` must be >= 1 (got 0)", flag);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_positive_usize(flag: &str, val: usize) -> Result<()> {
+        if val == 0 {
+            bail!("`{}` must be >= 1 (got 0)", flag);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_override_rho(val: Option<f64>) -> Result<()> {
+        if let Some(r) = val {
+            if !(r.is_finite() && (0.0..1.0).contains(&r)) {
+                bail!(
+                    "`--override-rho` must be finite and in [0.0, 1.0) (got {})",
+                    r
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn compose_gate_mosaic_reason(
+        consensus_is_mixture: bool,
+        demix_is_mixture: bool,
+        consensus_reason: &str,
+    ) -> String {
+        match (consensus_is_mixture, demix_is_mixture) {
+            (true, true) => format!(
+                "Blocked by both consensus mixture gate ({}) and demix SAMPLE_MIXTURE verdict",
+                consensus_reason
+            ),
+            (true, false) => format!("Blocked by consensus mixture gate: {}", consensus_reason),
+            (false, true) => {
+                "Blocked by demix physical phasing verdict: SAMPLE_MIXTURE".to_string()
+            }
+            (false, false) => consensus_reason.to_string(),
+        }
+    }
+
+    fn ensure_parent_dir(path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        Ok(())
+    }
+
     fn resolve_primer_report(
-        bam: &PathBuf,
-        ref_seqs: &std::collections::BTreeMap<String, Vec<u8>>,
-        mask_json: Option<&PathBuf>,
-        bed_dir: Option<&PathBuf>,
+        bam: &Path,
+        ref_seqs: &BTreeMap<String, Vec<u8>>,
+        mask_json: Option<&Path>,
+        bed_dir: Option<&Path>,
         auto_primers: bool,
+        min_mapq: u8,
     ) -> Result<Option<PrimerReport>> {
         if let Some(mj) = mask_json {
             let rep: PrimerReport = serde_json::from_slice(
@@ -184,8 +262,11 @@ mod cli {
             return Ok(Some(rep));
         }
         if auto_primers {
-            let p = PrimerDetectParams::default();
-            let rep = analyze_bam_primers(bam, ref_seqs, bed_dir.map(|x| x.as_path()), &p)?;
+            let p = PrimerDetectParams {
+                min_mapq,
+                ..PrimerDetectParams::default()
+            };
+            let rep = analyze_bam_primers(bam, ref_seqs, bed_dir, &p)?;
             return Ok(Some(rep));
         }
         Ok(None)
@@ -199,12 +280,18 @@ mod cli {
                 ref_fasta,
                 pack,
                 bed_dir,
+                min_mapq,
                 z_threshold,
                 min_start_fraction,
                 footprint_k,
                 bed_match_min_frac,
                 out_json,
             } => {
+                validate_positive_f64("--z-threshold", z_threshold)?;
+                validate_unit_interval_positive("--min-start-fraction", min_start_fraction)?;
+                validate_positive_u32("--footprint-k", footprint_k)?;
+                validate_unit_interval_positive("--bed-match-min-frac", bed_match_min_frac)?;
+
                 let ref_seqs = if let Some(pdir) = pack {
                     load_pack_and_ref(&pdir, ref_fasta.as_deref())?.ref_seqs
                 } else if let Some(rf) = ref_fasta {
@@ -213,6 +300,7 @@ mod cli {
                     bail!("Provide either `--ref-fasta` or `--pack` to `bircon primers`");
                 };
                 let params = PrimerDetectParams {
+                    min_mapq,
                     z_threshold,
                     min_start_fraction,
                     footprint_k,
@@ -220,11 +308,7 @@ mod cli {
                     ..PrimerDetectParams::default()
                 };
                 let report = analyze_bam_primers(&bam, &ref_seqs, bed_dir.as_deref(), &params)?;
-                if let Some(parent) = out_json.parent() {
-                    if !parent.as_os_str().is_empty() {
-                        fs::create_dir_all(parent)?;
-                    }
-                }
+                ensure_parent_dir(&out_json)?;
                 let mut json_txt = serde_json::to_string_pretty(&report)?;
                 json_txt.push('\n');
                 fs::write(&out_json, json_txt)?;
@@ -236,40 +320,37 @@ mod cli {
                 mask_json,
                 bed_dir,
                 auto_primers,
-                no_auto_primers,
+                min_mapq,
                 min_qual,
                 min_freq,
                 min_depth,
                 out_tsv,
                 out_json,
             } => {
+                validate_unit_interval_positive("--min-freq", min_freq)?;
+                validate_positive_u32("--min-depth", min_depth)?;
+
                 let loaded = load_pack_and_ref(&pack, ref_fasta.as_deref())?;
                 let prep = resolve_primer_report(
                     &bam,
                     &loaded.ref_seqs,
-                    mask_json.as_ref(),
-                    bed_dir.as_ref(),
-                    auto_primers && !no_auto_primers,
+                    mask_json.as_deref(),
+                    bed_dir.as_deref(),
+                    auto_primers,
+                    min_mapq,
                 )?;
                 let params = CallParams {
+                    min_mapq,
                     min_qual,
                     min_freq,
                     min_depth,
                     ..CallParams::default()
                 };
                 let report = call_variants_from_bam(&bam, &loaded, prep.as_ref(), &params)?;
-                if let Some(parent) = out_tsv.parent() {
-                    if !parent.as_os_str().is_empty() {
-                        fs::create_dir_all(parent)?;
-                    }
-                }
+                ensure_parent_dir(&out_tsv)?;
                 fs::write(&out_tsv, format_call_tsv(&report))?;
                 if let Some(oj) = out_json {
-                    if let Some(parent) = oj.parent() {
-                        if !parent.as_os_str().is_empty() {
-                            fs::create_dir_all(parent)?;
-                        }
-                    }
+                    ensure_parent_dir(&oj)?;
                     let mut j = serde_json::to_string_pretty(&report)?;
                     j.push('\n');
                     fs::write(&oj, j)?;
@@ -282,43 +363,43 @@ mod cli {
                 mask_json,
                 bed_dir,
                 auto_primers,
-                no_auto_primers,
+                min_mapq,
                 min_qual,
                 min_freq,
                 min_indel_freq,
+                no_consensus_indels,
                 min_depth,
                 out_fasta,
                 out_json,
             } => {
+                validate_unit_interval_positive("--min-freq", min_freq)?;
+                validate_unit_interval_positive("--min-indel-freq", min_indel_freq)?;
+                validate_positive_u32("--min-depth", min_depth)?;
+
                 let loaded = load_pack_and_ref(&pack, ref_fasta.as_deref())?;
                 let prep = resolve_primer_report(
                     &bam,
                     &loaded.ref_seqs,
-                    mask_json.as_ref(),
-                    bed_dir.as_ref(),
-                    auto_primers && !no_auto_primers,
+                    mask_json.as_deref(),
+                    bed_dir.as_deref(),
+                    auto_primers,
+                    min_mapq,
                 )?;
                 let params = ConsensusParams {
+                    min_mapq,
                     min_qual,
                     min_freq,
                     min_indel_freq,
+                    no_consensus_indels,
                     min_depth,
                     ..ConsensusParams::default()
                 };
                 let (fasta, report) =
                     build_consensus_from_bam(&bam, &loaded, prep.as_ref(), &params)?;
-                if let Some(parent) = out_fasta.parent() {
-                    if !parent.as_os_str().is_empty() {
-                        fs::create_dir_all(parent)?;
-                    }
-                }
+                ensure_parent_dir(&out_fasta)?;
                 fs::write(&out_fasta, fasta)?;
                 if let Some(oj) = out_json {
-                    if let Some(parent) = oj.parent() {
-                        if !parent.as_os_str().is_empty() {
-                            fs::create_dir_all(parent)?;
-                        }
-                    }
+                    ensure_parent_dir(&oj)?;
                     let mut j = serde_json::to_string_pretty(&report)?;
                     j.push('\n');
                     fs::write(&oj, j)?;
@@ -335,7 +416,7 @@ mod cli {
                 consensus_json,
                 bed_dir,
                 auto_primers,
-                no_auto_primers,
+                min_mapq,
                 min_qual,
                 min_site_depth,
                 min_abundance,
@@ -343,6 +424,11 @@ mod cli {
                 override_rho,
                 out_json,
             } => {
+                validate_positive_u32("--min-site-depth", min_site_depth)?;
+                validate_unit_interval_positive("--min-abundance", min_abundance)?;
+                validate_positive_usize("--max-support", max_support)?;
+                validate_override_rho(override_rho)?;
+
                 let sidecar: BarcodeSidecar = serde_json::from_slice(
                     &fs::read(&barcodes)
                         .with_context(|| format!("reading barcodes {}", barcodes.display()))?,
@@ -357,6 +443,7 @@ mod cli {
                     false
                 };
                 let params = DemixParams {
+                    min_mapq,
                     min_qual,
                     min_site_depth,
                     min_abundance,
@@ -370,9 +457,10 @@ mod cli {
                     let prep = resolve_primer_report(
                         &bam_path,
                         &loaded.ref_seqs,
-                        mask_json.as_ref(),
-                        bed_dir.as_ref(),
-                        auto_primers && !no_auto_primers,
+                        mask_json.as_deref(),
+                        bed_dir.as_deref(),
+                        auto_primers,
+                        min_mapq,
                     )?;
                     demix_from_bam(
                         &run_id,
@@ -384,27 +472,24 @@ mod cli {
                     )?
                 } else if let Some(var_path) = variants {
                     let txt = fs::read_to_string(&var_path)?;
-                    let (obs, rho_est, scheme, m_pol) =
-                        observations_from_variant_table_str(&txt, &sidecar, 100)?;
+                    let table_obs = observations_from_variant_table_str(&txt, &sidecar, 100)?;
                     demix_from_observations(
                         &run_id,
                         &sidecar,
-                        &obs,
+                        &table_obs.obs_by_contig,
                         None,
-                        rho_est,
-                        &scheme,
-                        &m_pol,
+                        table_obs.rho_estimate,
+                        &table_obs.primer_scheme_inferred,
+                        &table_obs.library_structure_inferred,
+                        &table_obs.mask_policy,
+                        table_obs.coverage_assumed_from_median,
                         &params,
                     )?
                 } else {
                     bail!("Provide either `--bam` or `--variants` to `bircon demix`");
                 };
 
-                if let Some(parent) = out_json.parent() {
-                    if !parent.as_os_str().is_empty() {
-                        fs::create_dir_all(parent)?;
-                    }
-                }
+                ensure_parent_dir(&out_json)?;
                 let mut j = serde_json::to_string_pretty(&result)?;
                 j.push('\n');
                 fs::write(&out_json, j)?;
@@ -417,31 +502,43 @@ mod cli {
                 out_receipt_json,
                 fail_on_mixture,
             } => {
-                let crep: ConsensusReport = serde_json::from_slice(&fs::read(&consensus_json)?)?;
+                if !in_fasta.is_file() {
+                    bail!(
+                        "Input FASTA `{}` does not exist or is not a regular file",
+                        in_fasta.display()
+                    );
+                }
+                let crep: ConsensusReport = serde_json::from_slice(
+                    &fs::read(&consensus_json).with_context(|| {
+                        format!("reading consensus JSON {}", consensus_json.display())
+                    })?,
+                )?;
                 let demix_mixture = if let Some(dj) = demix_json {
-                    let drep: SampleMixtureResult = serde_json::from_slice(&fs::read(&dj)?)?;
+                    let drep: SampleMixtureResult = serde_json::from_slice(
+                        &fs::read(&dj)
+                            .with_context(|| format!("reading demix JSON {}", dj.display()))?,
+                    )?;
                     drep.verdict == CisTransVerdict::SampleMixture
                 } else {
                     false
                 };
                 let blocked = crep.is_sample_mixture || demix_mixture;
+                let reason = compose_gate_mosaic_reason(
+                    crep.is_sample_mixture,
+                    demix_mixture,
+                    &crep.mixture_gate_reason,
+                );
                 let receipt = serde_json::json!({
                     "mosaic_calling_permitted": !blocked,
                     "consensus_is_sample_mixture": crep.is_sample_mixture,
                     "demix_is_sample_mixture": demix_mixture,
-                    "reason": crep.mixture_gate_reason,
+                    "reason": reason,
                 });
-                if let Some(p) = out_receipt_json.parent() {
-                    if !p.as_os_str().is_empty() {
-                        fs::create_dir_all(p)?;
-                    }
-                }
-                fs::write(&out_receipt_json, serde_json::to_vec_pretty(&receipt)?)?;
-                if let Some(p) = out_fasta.parent() {
-                    if !p.as_os_str().is_empty() {
-                        fs::create_dir_all(p)?;
-                    }
-                }
+                ensure_parent_dir(&out_receipt_json)?;
+                let mut receipt_txt = serde_json::to_string_pretty(&receipt)?;
+                receipt_txt.push('\n');
+                fs::write(&out_receipt_json, receipt_txt)?;
+                ensure_parent_dir(&out_fasta)?;
                 if blocked {
                     fs::write(&out_fasta, b"")?;
                     if fail_on_mixture {
@@ -453,6 +550,115 @@ mod cli {
             }
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn test_cli_flag_parsing_conflicts_and_auto_primers_bool() {
+            let parsed = Cli::try_parse_from([
+                "bircon",
+                "consensus",
+                "--bam",
+                "in.bam",
+                "--pack",
+                "pack_dir",
+                "--auto-primers",
+                "false",
+                "--no-consensus-indels",
+                "--min-mapq",
+                "30",
+                "--out-fasta",
+                "out.fa",
+            ])
+            .expect("valid consensus CLI flags must parse");
+
+            match parsed.command {
+                Commands::Consensus {
+                    auto_primers,
+                    no_consensus_indels,
+                    min_mapq,
+                    ..
+                } => {
+                    assert!(!auto_primers);
+                    assert!(no_consensus_indels);
+                    assert_eq!(min_mapq, 30);
+                }
+                _ => panic!("expected Consensus command"),
+            }
+
+            // Legacy `--no-auto-primers` must no longer exist
+            assert!(Cli::try_parse_from([
+                "bircon",
+                "call",
+                "--bam",
+                "in.bam",
+                "--pack",
+                "pack_dir",
+                "--no-auto-primers",
+                "--out-tsv",
+                "out.tsv",
+            ])
+            .is_err());
+
+            // `--bam` and `--variants` on `demix` must conflict
+            assert!(Cli::try_parse_from([
+                "bircon",
+                "demix",
+                "--bam",
+                "in.bam",
+                "--variants",
+                "in.tsv",
+                "--pack",
+                "pack_dir",
+                "--barcodes",
+                "barcodes.json",
+                "--out-json",
+                "out.json",
+            ])
+            .is_err());
+        }
+
+        #[test]
+        fn test_cli_numeric_validation_and_gate_mosaic_reasons() {
+            assert!(validate_unit_interval_positive("--min-indel-freq", 0.0).is_err());
+            assert!(validate_unit_interval_positive("--min-indel-freq", f64::NAN).is_err());
+            assert!(validate_unit_interval_positive("--min-indel-freq", f64::INFINITY).is_err());
+            assert!(validate_unit_interval_positive("--min-indel-freq", 1.01).is_err());
+            assert!(validate_unit_interval_positive("--min-indel-freq", 1.0).is_ok());
+
+            assert!(validate_positive_f64("--z-threshold", 0.0).is_err());
+            assert!(validate_positive_f64("--z-threshold", -5.0).is_err());
+            assert!(validate_positive_f64("--z-threshold", f64::NAN).is_err());
+            assert!(validate_positive_f64("--z-threshold", 15.0).is_ok());
+
+            assert!(validate_override_rho(Some(-0.01)).is_err());
+            assert!(validate_override_rho(Some(1.0)).is_err());
+            assert!(validate_override_rho(Some(f64::NAN)).is_err());
+            assert!(validate_override_rho(Some(0.0)).is_ok());
+            assert!(validate_override_rho(Some(0.025)).is_ok());
+
+            assert!(validate_positive_u32("--min-depth", 0).is_err());
+            assert!(validate_positive_usize("--max-support", 0).is_err());
+
+            let r_joint = compose_gate_mosaic_reason(true, true, "12_polymorphic_sites");
+            assert!(r_joint.contains("both consensus mixture gate"));
+            assert!(r_joint.contains("12_polymorphic_sites"));
+            assert!(r_joint.contains("SAMPLE_MIXTURE"));
+
+            let r_demix_only = compose_gate_mosaic_reason(false, true, "clonal_consensus");
+            assert!(r_demix_only.contains("demix"));
+            assert!(r_demix_only.contains("SAMPLE_MIXTURE"));
+            assert!(!r_demix_only.contains("clonal_consensus"));
+
+            let r_cons_only = compose_gate_mosaic_reason(true, false, "12_polymorphic_sites");
+            assert!(r_cons_only.contains("consensus mixture gate"));
+
+            let r_ok = compose_gate_mosaic_reason(false, false, "clonal_consensus");
+            assert_eq!(r_ok, "clonal_consensus");
+        }
     }
 }
 

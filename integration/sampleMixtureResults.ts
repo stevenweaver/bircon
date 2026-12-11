@@ -2,7 +2,7 @@
  * Sibling TypeScript types to `PrecomputedResult` for `brc-analytics`
  * (`feature/rhiztype-h5n1-integration`) and `brc-surveillance` dossier rendering.
  *
- * Generated from `sample_mixture_results.yaml`.
+ * Synchronized 1:1 with `sample_mixture_results.yaml` (`bircon-sample-mixture/2`).
  */
 
 export type CisTransVerdict =
@@ -44,6 +44,7 @@ export interface ContigIdentifiability {
   support_gram_condition_number?: number | null;
   solver_kkt_gap: number;
   solver_converged: boolean;
+  coverage_assumed_from_median: boolean;
 }
 
 export interface AbundanceEstimate {
@@ -75,6 +76,44 @@ export interface BreakpointInterval {
   n22: number;
 }
 
+export interface PairPhasingEvidence {
+  contig: string;
+  lineage_a: string;
+  lineage_b: string;
+  pos1: number;
+  pos2: number;
+  base_a1: string;
+  base_b1: string;
+  base_a2: string;
+  base_b2: string;
+  n11: number;
+  n12: number;
+  n21: number;
+  n22: number;
+  p_fisher?: number | null;
+  p_mosaic_binomial?: number | null;
+  log2_odds_ratio: number;
+  classification:
+    | "TRANS_MIXTURE"
+    | "CIS_MOSAIC_AB"
+    | "CIS_MOSAIC_BA"
+    | "MONOMORPHIC_A"
+    | "MONOMORPHIC_B"
+    | "UNINFORMATIVE"
+    | string;
+}
+
+export interface PhasingSummary {
+  verdict: CisTransVerdict;
+  n_informative_pairs: number;
+  n_spanned_divergent_pairs: number;
+  n_total_divergent_pairs: number;
+  n_trans_mixture_pairs: number;
+  n_cis_mosaic_pairs: number;
+  breakpoints: BreakpointInterval[];
+  top_pair_evidence: PairPhasingEvidence[];
+}
+
 export interface SegmentMixtureResult {
   segment: string;
   total_lineages_searched: number;
@@ -88,7 +127,7 @@ export interface SegmentMixtureResult {
   n_residual_transmitted_sites: number;
   verdict: CisTransVerdict;
   n_informative_pairs: number;
-  breakpoint_ci?: BreakpointInterval | null;
+  breakpoints: BreakpointInterval[];
   identifiability: ContigIdentifiability;
 }
 
@@ -105,9 +144,9 @@ export interface SegmentConcordance {
 }
 
 export interface MixtureProvenance {
-  workflow_trs_id?: string;
-  workflow_version?: string;
-  invocation_id?: string;
+  workflow_trs_id?: string | null;
+  workflow_version?: string | null;
+  invocation_id?: string | null;
   tool_name: string;
   tool_version: string;
   profile_pack: string;
@@ -118,6 +157,7 @@ export interface MixtureProvenance {
   barcode_matrix_sha256: string;
   primer_scheme_inferred: string;
   mask_policy: string;
+  min_mapq?: number | null;
 }
 
 export interface SampleMixtureResult {
@@ -132,10 +172,11 @@ export interface SampleMixtureResult {
   verdict: CisTransVerdict;
   consensus_mixture_gate_blocked: boolean;
   n_informative_pairs: number;
-  breakpoint_ci?: BreakpointInterval | null;
+  breakpoints: BreakpointInterval[];
   identifiability: ContigIdentifiability;
   per_segment?: SegmentMixtureResult[] | null;
   segment_concordance?: SegmentConcordance | null;
+  phasing_details?: PhasingSummary | null;
   provenance: MixtureProvenance;
 }
 
